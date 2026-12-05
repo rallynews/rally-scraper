@@ -41,6 +41,17 @@ jobs:
           python -m pip install --upgrade pip
           pip install requests beautifulsoup4 lxml trafilatura --break-system-packages
       
+      # The filter's scores from earlier runs (score_cache.py), so a story the
+      # filter already turned away is not scored again on every run for two
+      # days. Kept in the Actions cache rather than git: it changes every run
+      # and is nobody's business to review. A miss only means a full-price run.
+      - name: Restore remembered scores
+        uses: actions/cache/restore@v4
+        with:
+          path: score_cache.json
+          key: score-cache-${{ github.run_id }}
+          restore-keys: score-cache-
+
       - name: Run scraper
         env:
           OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
@@ -69,6 +80,15 @@ jobs:
           JOYSCROLL_MAX_CALLS: ${{ vars.JOYSCROLL_MAX_CALLS }}
         run: |
           python scraper.py
+
+      # Saved even when a later step fails: the scores were paid for either way.
+      # Each run saves under its own key; the restore above picks the newest.
+      - name: Save remembered scores
+        if: always() && hashFiles('score_cache.json') != ''
+        uses: actions/cache/save@v4
+        with:
+          path: score_cache.json
+          key: score-cache-${{ github.run_id }}
       
       - name: Configure Git
         run: |
