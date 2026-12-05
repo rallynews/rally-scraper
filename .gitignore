@@ -4,3 +4,5 @@ __pycache__/
 .env
 api/config.php
 *_preview.html
+score_cache.json
+score_cache.json.tmp

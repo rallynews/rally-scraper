@@ -21,6 +21,8 @@ import image_library
 import source_directory
 import editorial_filter
 import joyscroll_games
+import score_cache
+import dedupe
 
 # ═══════════════════════════════════════════════════════════════
 # CONFIGURATION
@@ -539,57 +541,48 @@ def generate_rallying_cry_rss(entry):
         f.write(rss)
     print("✓ rallyingcries.rss updated")
 
-def score_article(title, summary, filter_config):
+def score_article(title, summary, filter_config, cache=None):
     """Score a story against the filter version deployed in Rally Studio.
 
     Still one AI call per candidate: the model answers every scoring question in
     a single reply, and the average of those answers is the story's score.
+
+    With a cache (score_cache.py), a story judged by an earlier run under the
+    same filter wording is not sent to the model again: its stored answers are
+    evaluated afresh instead, which gives the same result.
 
     Returns (average, published, why_not). The average is None when the model
     gave no usable answer — the caller treats that as a rejection, because
     publishing on an unparseable reply would mean publishing unjudged.
     """
     prompt = editorial_filter.build_prompt(filter_config, title, summary)
-    scores = editorial_filter.parse_scores(call_ai(prompt), len(filter_config['questions']))
-    if scores is None:
-        return None, False, 'no usable answer'
+    expected = len(filter_config['questions'])
+    scores = score_cache.get(cache, prompt) if cache is not None else None
+    if scores is not None and len(scores) == expected:
+        print(f"    (score remembered from an earlier run)")
+    else:
+        scores = editorial_filter.parse_scores(call_ai(prompt), expected)
+        if scores is None:
+            return None, False, 'no usable answer'
+        if cache is not None:
+            score_cache.put(cache, prompt, scores)
     return editorial_filter.evaluate(filter_config, scores)
 
 def is_duplicate_topic(new_title, new_summary, recent_articles):
-    """Check if this article is about the same topic as recent articles"""
-    # Compare with last 20 articles to detect duplicate topics
-    for article in recent_articles[:20]:
-        prompt = f"""Are these two articles about the SAME topic/event/story?
+    """Check if this article is about the same topic as recent articles.
 
-Article 1:
-Title: {new_title}
-Summary: {new_summary}
-
-Article 2:
-Title: {article['title']}
-Summary: {article.get('summary', article.get('content', ''))[:300]}
-
-Rules:
-- YES if they're about the same specific event, announcement, or story
-- YES if one is a follow-up to the other
-- NO if they're just in the same general category
-- NO if they're about different aspects of a broader topic
-
-Examples of SAME topic:
-- "Nvidia invests $40B in AI" vs "Nvidia embraces AI investor role" → YES (same investment)
-- "Hungary elects new PM" vs "Peter Magyar sworn in as PM" → YES (same event)
-
-Examples of DIFFERENT topics:
-- "NASA Mars rover" vs "SpaceX launches satellite" → NO (different space stories)
-- "NYC rent freeze" vs "LA housing policy" → NO (different cities)
-
-Answer ONLY: YES or NO"""
-        
-        result = call_ai(prompt, timeout=10)
-        if result and 'YES' in result.upper():
-            print(f"    ✗ Duplicate topic of: {article['title'][:60]}...")
-            return True
-    
+    One call that shows the model the 20 newest articles at once (dedupe.py),
+    rather than one call per article. A failed call counts as not a duplicate,
+    as it did before.
+    """
+    recent = recent_articles[:dedupe.RECENT]
+    if not recent:
+        return False
+    prompt = dedupe.build_prompt(new_title, new_summary, recent)
+    match = dedupe.parse_reply(call_ai(prompt, timeout=20), len(recent))
+    if match:
+        print(f"    ✗ Duplicate topic of: {recent[match - 1]['title'][:60]}...")
+        return True
     return False
 
 def categorize_article(title, summary):
@@ -1378,7 +1371,11 @@ def scrape_news():
     new_articles = []
     rejected_articles = []   # negative/neutral articles collected for balance.json
     rejected_scores = []     # scores of stories the cutoff turned away, for the run summary
-    scored_count = 0         # candidates the model actually scored, for the run report
+    scored_count = 0         # candidates judged this run (scored now or remembered), for the run report
+    # Scores from earlier runs (score_cache.py). A story the filter has already
+    # judged, under the same filter wording, is not sent to the model again.
+    scores_seen = score_cache.load()
+    print(f"Remembered scores from earlier runs: {len(scores_seen)}")
     best_score = None        # the best score seen this run, qualified or not
     checked_urls = set()     # URLs already evaluated this run (across all passes)
     pass_num = 0
@@ -1486,7 +1483,7 @@ def scrape_news():
                             continue
 
                     print(f"  Checking: {title[:60]}...")
-                    score, qualified, why_not = score_article(title, summary, filter_config)
+                    score, qualified, why_not = score_article(title, summary, filter_config, scores_seen)
                     scored_count += 1
                     if score is None:
                         # No usable answer from the model. Rejecting is the safe
@@ -1508,7 +1505,7 @@ def scrape_news():
                         # A shortfall can never be larger than the target, so
                         # more than that many fallback candidates cannot help.
                         # Holding them anyway would spend the enrichment calls —
-                        # dedupe alone is up to 20 of them — on stories the run
+                        # dedupe, category, metadata and summary — on stories the run
                         # has no way to use.
                         held = len(new_articles) - strong_held()
                         if held >= MIN_NEW_ARTICLES and not fills_a_gap:
@@ -1648,6 +1645,8 @@ def scrape_news():
         if new_candidates_this_pass == 0:
             print(f"\nNo new entries found in pass {pass_num}. Feeds exhausted.")
             break
+
+    score_cache.save(scores_seen)
 
     # The run-level half of the filter. Everything above only decided which
     # stories QUALIFY; this decides which of them the run publishes — all of the
