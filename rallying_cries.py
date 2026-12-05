@@ -100,7 +100,8 @@ def clean(s: str) -> str:
 def esc(s: str) -> str:
     """Escape for safe insertion into our HTML."""
     return (s.replace("&", "&amp;").replace("<", "&lt;")
-             .replace(">", "&gt;").replace('"', "&quot;"))
+             .replace(">", "&gt;").replace('"', "&quot;")
+             .replace("{", "&#123;").replace("}", "&#125;"))
 
 
 def reader_url(category: str, raw_title: str) -> str:
@@ -218,7 +219,7 @@ def card_data(story, url_to_article):
         image = match.get("image_url") or ""
         summary = clean(match.get("summary") or match.get("content") or "")
     else:
-        href = src
+        href = src if urllib.parse.urlsplit(src).scheme in ("http", "https") else "https://rally.news"
         image = ""
         summary = ""
     return {"href": href, "title": title, "image": image, "summary": summary}

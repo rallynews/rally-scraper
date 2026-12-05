@@ -29,6 +29,9 @@ concurrency:
   group: bluesky-clips
   cancel-in-progress: false
 
+permissions:
+  contents: read
+
 jobs:
   clips:
     runs-on: ubuntu-latest

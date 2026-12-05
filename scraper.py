@@ -11,7 +11,7 @@ import json
 import xml.etree.ElementTree as ET
 from datetime import datetime, timedelta
 from email.utils import parsedate_to_datetime
-from urllib.parse import urljoin
+from urllib.parse import urljoin, urlsplit
 from bs4 import BeautifulSoup
 import time
 import os
@@ -427,14 +427,16 @@ def _rallying_cry_story(story, approved_articles):
     """The model only hands back a title and a URL for each story it mentioned.
     The website's source cards also show the story's photo, its publisher and a
     line of summary, so those are copied in from the article itself here, while
-    it is still to hand. Matched by URL, then by title; unmatched stories keep
-    just what the model gave."""
+    it is still to hand. Matched by URL, then by title; a story that matches no
+    approved article is dropped (returns None), and a matched story always takes
+    the article's own URL."""
     match = next((a for a in approved_articles if a.get('url') == story.get('url')), None) \
         or next((a for a in approved_articles if a.get('title') == story.get('title')), None)
     if not match:
-        return story
+        return None
     return {
         **story,
+        'url': match.get('url', ''),
         'source': match.get('source', ''),
         'summary': match.get('rally_summary') or match.get('summary', ''),
         'thumbnail': match.get('image_url', ''),
@@ -480,7 +482,8 @@ The "stories" array must contain only the 2–4 articles you actually referenced
     try:
         data = json.loads(cleaned)
         stories = [s for s in data.get('stories', []) if isinstance(s, dict) and 'title' in s]
-        return {'content': data.get('content', ''), 'stories': [_rallying_cry_story(s, approved_articles) for s in stories]}
+        matched = [_rallying_cry_story(s, approved_articles) for s in stories]
+        return {'content': data.get('content', ''), 'stories': [s for s in matched if s is not None]}
     except (json.JSONDecodeError, AttributeError):
         # AI returned plain text instead of JSON — use it as content directly
         if cleaned.startswith('{') or cleaned.startswith('['):
@@ -1428,6 +1431,8 @@ def scrape_news():
 
                 for entry in entries[start_idx:end_idx]:
                     url = entry.get('link', '').strip()
+                    if urlsplit(url).scheme not in ('http', 'https'):
+                        continue
                     if not url or url in checked_urls:
                         continue
 
