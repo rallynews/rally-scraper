@@ -150,7 +150,8 @@ def clean(s: str) -> str:
 def esc(s: str) -> str:
     """Escape for safe insertion into our HTML."""
     return (s.replace("&", "&amp;").replace("<", "&lt;")
-             .replace(">", "&gt;").replace('"', "&quot;"))
+             .replace(">", "&gt;").replace('"', "&quot;")
+             .replace("{", "&#123;").replace("}", "&#125;"))
 
 
 def reader_url(category: str, raw_title: str) -> str:
@@ -508,7 +509,12 @@ def cry_story_link(story, url_to_article):
     title = clean(story.get("title", ""))
     src = story.get("url", "")
     match = url_to_article.get(src)
-    href = reader_url(match["category"], story.get("title", "")) if match else src
+    if match:
+        href = reader_url(match["category"], story.get("title", ""))
+    elif urllib.parse.urlsplit(src).scheme in ("http", "https"):
+        href = src
+    else:
+        href = "https://rally.news"
     return href, title
 
 
@@ -789,7 +795,7 @@ def pick_friends(friends, k=FRIENDS_PER_ISSUE):
 
 
 def build_subject(featured):
-    t = clean(featured.get("title", ""))
+    t = clean(featured.get("title", "")).replace("{", "(").replace("}", ")")
     if len(t) > 90:
         t = t[:87].rstrip() + "…"
     return f"Bright Spots: {t} & 2 more pieces of good news."
