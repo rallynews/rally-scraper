@@ -151,7 +151,9 @@ RULE = "#E5E5E5"
 BOX_BG = "#EDF1ED"           # light green-grey, Rallying Cry box only
 LOGO_URL = "https://rally.news/images/icons/brightspots.png"
 HOME_URL = "https://rally.news/"
-APP_URL = "https://play.google.com/store/apps/details?id=com.rallynews.rallynews"
+# /app sends iPhones to the App Store, Android to Google Play, and anyone else
+# to the pitch page with both badges.
+APP_URL = "https://rally.news/app"
 FONT = "-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Helvetica,Arial,sans-serif"
 SERIF = "Georgia,'Times New Roman',serif"
 INCLUDE_FEATURED_IMAGE = False   # flip to True if you ever want the lead image
