@@ -1,20 +1,38 @@
 name: Send Bright Spots Newsletter
 
-# Triggered externally (e.g. once a day by cron-jobs.org via the GitHub API),
-# exactly like your scraper. No internal schedule on purpose.
+# Triggered externally by cron-job.org through the GitHub API (see
+# BRIGHTSPOTS-CRON.md) and by Studio when an editor submits. No internal schedule
+# on purpose.
+#
+#   mode=draft    Friday 08:00 Berlin — build Saturday's AI version for Studio
+#   mode=check    started by Studio on submit — spelling-check the edited version
+#   mode=send     Saturday 11:00 Berlin — send (the default, so a dispatch with
+#                 no inputs sends, as it always has)
+#   mode=preview  build the AI version as an artifact; sends and stores nothing
 on:
   workflow_dispatch:
     inputs:
+      mode:
+        description: "draft (Friday), check (after a Studio submit), send (Saturday) or preview"
+        type: choice
+        options: [send, draft, check, preview]
+        default: send
       dry_run:
-        description: "Build a preview only (do NOT send to subscribers)"
+        description: "Build a preview only (do NOT send to subscribers). Same as mode=preview."
         type: boolean
         default: false
 
 permissions:
   contents: read
 
+# One run per mode at a time. A send also claims its issue on rally.news, so a
+# double-fired trigger can never send twice.
+concurrency:
+  group: brightspots-${{ inputs.dry_run && 'preview' || inputs.mode || 'send' }}
+  cancel-in-progress: false
+
 jobs:
-  send:
+  run:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -28,18 +46,20 @@ jobs:
       - name: Install dependencies
         run: pip install requests --break-system-packages
 
-      - name: Compile and send Bright Spots
+      - name: Bright Spots (${{ inputs.dry_run && 'preview' || inputs.mode || 'send' }})
         env:
           NEWS_API_URL: ${{ secrets.NEWS_API_URL }}
           OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
           BREVO_API_KEY: ${{ secrets.BREVO_API_KEY }}
+          BRIGHTSPOTS_API_KEY: ${{ secrets.BRIGHTSPOTS_API_KEY }}
+          MODE: ${{ inputs.mode || 'send' }}
           DRY_RUN: ${{ inputs.dry_run && '1' || '' }}
         run: python newsletter.py
 
-      # When you run a dry run from the Actions tab, the preview is saved here so
-      # you can download and open it in a browser before going live.
-      - name: Upload preview (dry run only)
-        if: ${{ inputs.dry_run }}
+      # A preview run saves the email here so you can download and open it in a
+      # browser before going live.
+      - name: Upload preview (preview only)
+        if: ${{ inputs.dry_run || inputs.mode == 'preview' }}
         uses: actions/upload-artifact@v4
         with:
           name: newsletter-preview

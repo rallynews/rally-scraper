@@ -5,6 +5,7 @@ python -m unittest discover tests
 import os
 import random
 import sys
+import json
 import unittest
 from unittest import mock
 
@@ -103,7 +104,7 @@ class HtmlTests(unittest.TestCase):
         friends = [{"name": "Friend", "link": "https://friend.example"}]
         out = newsletter.build_html(NEWS[0], NEWS[3:4], ["Label:"], "Intro", cry, friends, {},
                                     themed=themed, world=world)
-        i_cry = out.index("Today’s Rallying Cry")
+        i_cry = out.index("Rallying Cry:")
         i_theme = out.index("Stories of Love")
         i_world = out.index("Around The World")
         i_friends = out.index("Friends of The Bright Spots")
@@ -114,6 +115,133 @@ class HtmlTests(unittest.TestCase):
     def test_sections_left_out_when_empty(self):
         out = newsletter.build_html(NEWS[0], [], [], "Intro", None, [], {})
         self.assertNotIn(">Around The World<", out)
+
+
+    def test_ai_notice_only_on_ai_version(self):
+        draft = newsletter.issue_from_parts(NEWS[0], NEWS[3:4], ["Label:"], "Intro", None, [], {})
+        self.assertIn("compiled by AI", newsletter.render_html(draft))
+        edited = newsletter.apply_edits(draft, {})
+        self.assertNotIn("compiled by AI", newsletter.render_html(edited))
+
+
+def _draft():
+    cry = {"content": "Good things this week.", "stories": []}
+    friends = [{"name": "Friend", "link": "https://friend.example"}]
+    return newsletter.issue_from_parts(
+        NEWS[0], NEWS[3:5], ["For policy fans:", "Art lovers:"], "AI intro.", cry, friends, {},
+        themed=[("Stories of Love", NEWS[1])], world=[("Europe", NEWS[2])],
+        closing="AI closing.", issue_date=newsletter.datetime.date(2026, 12, 12))
+
+
+class EditTests(unittest.TestCase):
+    def test_edits_change_copy_but_never_links(self):
+        draft = _draft()
+        edits = {
+            "subject": "My subject", "intro": "My intro.", "closing": "",
+            "featured_title": "My headline", "more_heading": "Also lovely",
+            "cry_content": "My cry.", "cry_note": "",
+            "more": [{"label": "Hey:", "title": "New title", "url": "javascript:alert(1)"}],
+            "themed": [{"theme": "Love!", "title": ""}],
+            "world": [{"region": "Europa", "title": "Danish wind"}],
+            "friends": [{"name": "New friend", "link": "https://new.example"},
+                        {"name": "Bad", "link": "javascript:alert(1)"}],
+        }
+        out = newsletter.apply_edits(draft, edits)
+        self.assertEqual(out["subject"], "My subject")
+        self.assertEqual(out["closing"], "")          # optional: may be emptied
+        self.assertEqual(out["themed"][0]["title"], draft["themed"][0]["title"])  # required: kept
+        self.assertEqual(out["more"][0]["url"], draft["more"][0]["url"])
+        self.assertEqual(out["more"][1], draft["more"][1])
+        self.assertEqual(out["friends"], [{"name": "New friend", "link": "https://new.example"}])
+        self.assertFalse(out["ai_notice"])
+        html_out = newsletter.render_html(out)
+        for text in ("My intro.", "My headline", "Also lovely", "My cry.", "Love!", "Europa:", "New friend"):
+            self.assertIn(text, html_out)
+        self.assertNotIn("AI closing.", html_out)
+        self.assertNotIn("javascript:", html_out)
+        self.assertEqual(draft["intro"], "AI intro.")   # the draft itself is untouched
+
+    def test_braces_in_edits_cannot_reach_brevo_templating(self):
+        out = newsletter.apply_edits(_draft(), {"intro": "{{ contact.EMAIL }}", "subject": "Hi {{ x }}"})
+        rendered = newsletter.render_html(out)
+        self.assertNotIn("{{ contact", rendered)
+        self.assertEqual(rendered.count("{{"), 1)   # only Brevo's own {{ unsubscribe }}
+        self.assertEqual(newsletter.safe_subject(out["subject"]), "Hi (( x ))")
+
+
+class CheckTests(unittest.TestCase):
+    def test_check_fixes_typos_and_rejects_rewrites(self):
+        draft = _draft()
+        edited = newsletter.apply_edits(draft, {"intro": "Its a grate week.",
+                                                "featured_title": "A headlin"})
+        fields = dict(newsletter._check_fields(edited, draft))
+        # Unchanged publisher headlines are not sent to the check.
+        self.assertNotIn(("more", 0, "title"), fields)
+        self.assertIn(("featured", "title"), fields)
+
+        def fake(prompt, max_tokens, temperature, validate):
+            payload = json.loads(prompt[prompt.index("{"):])
+            reply = {}
+            for k, v in payload.items():
+                if v == "Its a grate week.":
+                    reply[k] = "It’s a great week."
+                elif v == "A headlin":
+                    reply[k] = "A completely different and much longer headline than before"
+                else:
+                    reply[k] = v
+            return validate(json.dumps(reply)), "mistral"
+
+        with mock.patch.object(newsletter, "ai_with_model", fake):
+            out, model = newsletter.check_issue(edited, draft)
+        self.assertEqual(model, "mistral")
+        self.assertEqual(out["intro"], "It’s a great week.")
+        self.assertEqual(out["featured"]["title"], "A headlin")   # rewrite refused
+
+    def test_check_failure_sends_as_written(self):
+        draft = _draft()
+        edited = newsletter.apply_edits(draft, {"intro": "Typo'd intro"})
+        with mock.patch.object(newsletter, "ai_with_model", mock.Mock(side_effect=RuntimeError("down"))):
+            out, model = newsletter.check_issue(edited, draft)
+        self.assertIsNone(model)
+        self.assertEqual(out, edited)
+
+    def test_model_fallback_order(self):
+        calls = []
+
+        def call(model, *a):
+            calls.append(model)
+            if model == newsletter.AI_MODELS[0]:
+                raise RuntimeError("mistral down")
+            return "ok"
+
+        with mock.patch.object(newsletter, "_ai_call", call), \
+             mock.patch.object(newsletter, "OPENROUTER_API_KEY", "k"):
+            self.assertEqual(newsletter.ai("x"), "ok")
+        self.assertEqual(calls, newsletter.AI_MODELS[:2])
+        self.assertTrue(newsletter.AI_MODELS[0].startswith("mistralai/"))
+
+
+class ScheduleTests(unittest.TestCase):
+    def test_issue_dates(self):
+        berlin = newsletter.TZ
+        fri = newsletter.datetime.datetime(2026, 12, 11, 8, 0, tzinfo=berlin)
+        sat = newsletter.datetime.datetime(2026, 12, 12, 11, 0, tzinfo=berlin)
+        wed = newsletter.datetime.datetime(2026, 12, 9, 11, 0, tzinfo=berlin)
+        self.assertEqual(str(newsletter.issue_date_for("draft", fri)), "2026-12-12")
+        self.assertEqual(str(newsletter.issue_date_for("send", sat)), "2026-12-12")
+        # A stray send on another day never uses up Saturday's issue.
+        self.assertEqual(str(newsletter.issue_date_for("send", wed)), "2026-12-09")
+
+    def test_week_of_news(self):
+        now = newsletter.datetime.datetime(2026, 12, 11, 7, 0, tzinfo=newsletter.datetime.timezone.utc)
+        news = [
+            art("Old", timestamp="2026-12-01T10:00:00Z", positivity_score="9"),
+            art("Mid", timestamp="2026-12-06T10:00:00Z", positivity_score="6"),
+            art("New", timestamp="2026-12-10T10:00:00Z", positivity_score="8"),
+            art("Undated"),
+        ]
+        out = [a["title"] for a in newsletter.week_of_news(news, now)]
+        self.assertEqual(out, ["New", "Mid", "Undated"])
 
 
 if __name__ == "__main__":
