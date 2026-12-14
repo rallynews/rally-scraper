@@ -244,5 +244,47 @@ class ScheduleTests(unittest.TestCase):
         self.assertEqual(out, ["New", "Mid", "Undated"])
 
 
+class TestSendOnce(unittest.TestCase):
+    """A send whose record never reached rally.news must not go out twice."""
+
+    def _row(self):
+        draft = newsletter.issue_from_parts(NEWS[0], NEWS[1:3], ["A", "B"], "Hi", None, [], {})
+        return {"issue_date": "2026-12-12", "status": "draft", "draft": draft}
+
+    def _api(self, sent_status=200):
+        calls = []
+
+        def fake(method, action, **data):
+            calls.append(action)
+            if action in ("issue", "claim_send"):
+                return 200, {"issue": self._row()}
+            if action == "sent":
+                return sent_status, {}
+            return 200, {}
+        return fake, calls
+
+    def test_skips_when_brevo_already_sent(self):
+        fake, calls = self._api()
+        with mock.patch.object(newsletter, "BRIGHTSPOTS_API_KEY", "k"), \
+             mock.patch.object(newsletter, "bs_api", fake), \
+             mock.patch.object(newsletter, "already_sent_campaign", return_value=77), \
+             mock.patch.object(newsletter, "send_campaign") as send:
+            newsletter.run_send()
+        send.assert_not_called()
+        self.assertIn("sent", calls)
+
+    def test_failed_record_retries_then_stops_loudly(self):
+        fake, calls = self._api(sent_status=500)
+        with mock.patch.object(newsletter, "BRIGHTSPOTS_API_KEY", "k"), \
+             mock.patch.object(newsletter, "bs_api", fake), \
+             mock.patch.object(newsletter, "already_sent_campaign", return_value=None), \
+             mock.patch.object(newsletter, "send_campaign", return_value=88) as send, \
+             mock.patch.object(newsletter.time, "sleep"):
+            with self.assertRaises(SystemExit):
+                newsletter.run_send()
+        send.assert_called_once()
+        self.assertEqual(calls.count("sent"), 4)
+
+
 if __name__ == "__main__":
     unittest.main()
