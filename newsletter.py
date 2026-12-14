@@ -1207,7 +1207,7 @@ def already_sent_campaign(issue_date):
         r = requests.get(
             "https://api.brevo.com/v3/emailCampaigns",
             headers={"api-key": BREVO_API_KEY, "accept": "application/json"},
-            params={"type": "classic", "limit": 50, "sort": "desc"},
+            params={"type": "classic", "limit": 50, "sort": "desc", "excludeHtmlContent": "true"},
             timeout=60,
         )
         r.raise_for_status()
@@ -1420,7 +1420,9 @@ def run_send():
     earlier = already_sent_campaign(issue_date)
     if earlier:
         print(f"Brevo already sent campaign {earlier} for {issue_date}; not sending again.")
-        report_sent(issue_date, version, earlier, html_out)
+        if not report_sent(issue_date, version, earlier, html_out):
+            print(f"Brevo campaign {earlier} went out, but rally.news couldn't record it.", file=sys.stderr)
+            sys.exit(1)
         return
     try:
         campaign_id = send_campaign(issue["subject"], html_out, issue_date)
@@ -1430,7 +1432,7 @@ def run_send():
     print(f"Sent Bright Spots campaign {campaign_id} ({version} version) to list {LIST_ID}.")
     if not report_sent(issue_date, version, campaign_id, html_out):
         print(f"The email WAS sent (Brevo campaign {campaign_id}), but rally.news couldn't record it. "
-              "Do not re-run the send.", file=sys.stderr)
+              "A re-run finds it in Brevo and won't send it again.", file=sys.stderr)
         sys.exit(1)
 
 
