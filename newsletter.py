@@ -50,6 +50,7 @@ import html
 import json
 import copy
 import random
+import time
 import datetime
 import urllib.parse
 from zoneinfo import ZoneInfo
@@ -1195,6 +1196,45 @@ def safe_subject(subject):
 # ─────────────────────────────────────────────────────────────────────────────
 # Brevo send
 # ─────────────────────────────────────────────────────────────────────────────
+def already_sent_campaign(issue_date):
+    """The id of a Bright Spots campaign for this issue that Brevo has already
+    sent (or is sending), else None. Campaign names are "Bright Spots <date>",
+    so a re-run after a send whose record never reached rally.news can't email
+    the list a second time. If Brevo can't be asked, returns None and the send
+    goes ahead as before."""
+    name = f"Bright Spots {issue_date}"
+    try:
+        r = requests.get(
+            "https://api.brevo.com/v3/emailCampaigns",
+            headers={"api-key": BREVO_API_KEY, "accept": "application/json"},
+            params={"type": "classic", "limit": 50, "sort": "desc"},
+            timeout=60,
+        )
+        r.raise_for_status()
+        for c in r.json().get("campaigns") or []:
+            if c.get("name") == name and c.get("status") in ("sent", "in_process", "queued"):
+                return c.get("id")
+    except Exception as e:
+        print(f"[warn] couldn't check Brevo for an earlier send: {e}", file=sys.stderr)
+    return None
+
+
+def report_sent(issue_date, version, campaign_id, html_out, tries=4, wait=10):
+    """Record the send on rally.news, retrying a few times. True once stored."""
+    for attempt in range(tries):
+        try:
+            status, body = bs_api("POST", "sent", issue_date=issue_date, version=version,
+                                  campaign_id=str(campaign_id), sent_html=html_out)
+            if status == 200:
+                return True
+            print(f"[warn] recording the send failed: HTTP {status} {body}", file=sys.stderr)
+        except Exception as e:
+            print(f"[warn] recording the send failed: {e}", file=sys.stderr)
+        if attempt < tries - 1:
+            time.sleep(wait * (attempt + 1))
+    return False
+
+
 def send_campaign(subject, html_content, issue_date=None):
     headers = {"api-key": BREVO_API_KEY, "Content-Type": "application/json", "accept": "application/json"}
     create = requests.post(
@@ -1377,14 +1417,21 @@ def run_send():
         issue, version = row["draft"], "ai"
         print("No edits were submitted; sending the AI version.")
     html_out = render_html(issue)
+    earlier = already_sent_campaign(issue_date)
+    if earlier:
+        print(f"Brevo already sent campaign {earlier} for {issue_date}; not sending again.")
+        report_sent(issue_date, version, earlier, html_out)
+        return
     try:
         campaign_id = send_campaign(issue["subject"], html_out, issue_date)
     except Exception as e:
         bs_api("POST", "send_failed", issue_date=issue_date, error=str(e)[:500])
         raise
-    bs_api("POST", "sent", issue_date=issue_date, version=version, campaign_id=str(campaign_id),
-           sent_html=html_out)
     print(f"Sent Bright Spots campaign {campaign_id} ({version} version) to list {LIST_ID}.")
+    if not report_sent(issue_date, version, campaign_id, html_out):
+        print(f"The email WAS sent (Brevo campaign {campaign_id}), but rally.news couldn't record it. "
+              "Do not re-run the send.", file=sys.stderr)
+        sys.exit(1)
 
 
 def main():
