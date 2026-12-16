@@ -4,7 +4,9 @@ name: Send Bright Spots Newsletter
 # BRIGHTSPOTS-CRON.md) and by Studio when an editor submits. No internal schedule
 # on purpose.
 #
-#   mode=draft    Friday 08:00 Berlin — build Saturday's AI version for Studio
+#   mode=draft    Friday 08:00 Berlin — build Saturday's AI version for Studio,
+#                 plus any drafts requested from Studio's calendar
+#                 (requests_only=true: Studio's own dispatch, only those)
 #   mode=check    started by Studio on submit — spelling-check the edited version
 #   mode=send     Saturday 11:00 Berlin — send (the default, so a dispatch with
 #                 no inputs sends, as it always has)
@@ -17,6 +19,10 @@ on:
         type: choice
         options: [send, draft, check, preview]
         default: send
+      requests_only:
+        description: "Draft mode only: just the drafts requested from Studio's calendar, not tomorrow's issue."
+        type: boolean
+        default: false
       dry_run:
         description: "Build a preview only (do NOT send to subscribers). Same as mode=preview."
         type: boolean
@@ -28,7 +34,7 @@ permissions:
 # One run per mode at a time. A send also claims its issue on rally.news, so a
 # double-fired trigger can never send twice.
 concurrency:
-  group: brightspots-${{ inputs.dry_run && 'preview' || inputs.mode || 'send' }}
+  group: brightspots-${{ inputs.dry_run && 'preview' || inputs.mode || 'send' }}${{ inputs.requests_only && '-requests' || '' }}
   cancel-in-progress: false
 
 jobs:
@@ -44,7 +50,7 @@ jobs:
           python-version: "3.11"
 
       - name: Install dependencies
-        run: pip install requests --break-system-packages
+        run: pip install requests pillow --break-system-packages
 
       - name: Bright Spots (${{ inputs.dry_run && 'preview' || inputs.mode || 'send' }})
         env:
@@ -54,6 +60,7 @@ jobs:
           BRIGHTSPOTS_API_KEY: ${{ secrets.BRIGHTSPOTS_API_KEY }}
           MODE: ${{ inputs.mode || 'send' }}
           DRY_RUN: ${{ inputs.dry_run && '1' || '' }}
+          REQUESTS_ONLY: ${{ inputs.requests_only && '1' || '' }}
         run: python newsletter.py
 
       # A preview run saves the email here so you can download and open it in a

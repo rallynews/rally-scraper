@@ -17,6 +17,49 @@ Some safety nets:
 
 Edits are refused after 00:00 Saturday. The rally.news API enforces this, not the browser.
 
+### Drafting further ahead (the calendar)
+
+Studio ▸ Promotion ▸ Bright Spots shows a month of Saturdays, each marked
+*Nothing yet*, *AI draft*, *Edited draft*, *Edited · submitted*, *Drafting…* or
+*Sent*. Pick a future Saturday to draft it now:
+
+- **Evergreen stories**: the past 30 days, only stories that won't have dated.
+- **A theme**: the past 30 days, only stories that fit the theme the editor types.
+- **This week's stories**: the coming Saturday only.
+
+Stories used in issues within five weeks either side are left out. Send times
+never change: every issue still goes out on its own Saturday at 11:00.
+
+Studio starts the draft itself (`mode=draft`, `requests_only=true`) with the
+same `RALLY_GITHUB_DISPATCH_TOKEN` as the spelling check. If that dispatch
+fails, the request waits and the Friday job drafts it. A Saturday drafted from
+Studio is never replaced by Friday's automatic draft.
+
+**No new cron-job.org jobs are needed for this.** The two jobs below (Friday
+draft, Saturday send) are still the only ones.
+
+### Signs of Progress
+
+Each draft also picks three small line charts that sit above the featured
+story. `progress.py` fetches them from public sources (World Bank, Our World in
+Data, Eurostat, and city open-data portals for Chicago and New York) and keeps
+only charts that pass every check:
+
+- a fixed window per metric (since 2000, the last 10 years, or the last 36 months);
+- a real improvement and a trend line pointing the same way;
+- recent data;
+- no newer figure that undoes it;
+- agreement with a second source where one exists.
+
+At least one chart is worldwide, the three are different kinds, and no chart
+(a metric in a place) is repeated within four weeks. The line under each chart
+is a template filled from the data. Before the send, the charts are checked
+again against the sources; one that no longer passes is swapped for an
+alternate.
+
+The charts are PNG images stored on rally.news (`api/brightspots.php?action=chart`),
+because most email clients drop SVG. Each has alt text describing the trend.
+
 All three modes run the one workflow, `.github/workflows/newsletter.yml`, with a
 `mode` input. A dispatch with **no** inputs is a send, as before.
 
@@ -144,11 +187,13 @@ unedited issue for that day.
 2. Merge this repository's change, and add the `BRIGHTSPOTS_API_KEY` secret.
 3. **Preview:** Actions ▸ *Send Bright Spots Newsletter* ▸ Run workflow ▸ mode
    `preview`. Download the `newsletter-preview` artifact and open it. Nothing
-   is sent or stored.
+   is sent or stored. (The preview's charts are embedded in the file.)
 4. **Draft by hand once:** same, mode `draft`. The issue appears in Studio ▸
    Promotion ▸ Bright Spots. Running it again before anyone edits replaces the draft.
    Once someone has saved or submitted edits, it's left alone.
 5. Then create the Friday job (step 4) and move the send job (step 5).
+
+To see today's passing charts without drafting anything: `python progress.py`.
 
 To re-send after a failed send (Studio shows "The send … failed"), run the
 workflow with mode `send` on the same Saturday. A send that already went out is

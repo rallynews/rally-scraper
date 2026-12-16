@@ -183,8 +183,8 @@ class CheckTests(unittest.TestCase):
             payload = json.loads(prompt[prompt.index("{"):])
             reply = {}
             for k, v in payload.items():
-                if v == "Its a grate week.":
-                    reply[k] = "It’s a great week."
+                if "Its a grate week." in v:    # the intro, as rich text
+                    reply[k] = v.replace("Its a grate week.", "It’s a great week.")
                 elif v == "A headlin":
                     reply[k] = "A completely different and much longer headline than before"
                 else:
