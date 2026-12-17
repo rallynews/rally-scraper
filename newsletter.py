@@ -51,11 +51,16 @@ import json
 import copy
 import random
 import time
+import base64
+import hashlib
 import datetime
 import urllib.parse
+from html.parser import HTMLParser
 from zoneinfo import ZoneInfo
 
 import requests
+
+import progress
 
 # ─────────────────────────────────────────────────────────────────────────────
 # Config
@@ -195,6 +200,158 @@ def esc(s: str) -> str:
     return (s.replace("&", "&amp;").replace("<", "&lt;")
              .replace(">", "&gt;").replace('"', "&quot;")
              .replace("{", "&#123;").replace("}", "&#125;"))
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Rich text (the intro): a small allowlist, styled inline for email clients
+# ─────────────────────────────────────────────────────────────────────────────
+RICH_TAGS = {"p", "br", "strong", "b", "em", "i", "a", "ul", "ol", "li"}
+_RICH_VOID = {"br"}
+_RICH_DROP = {"script", "style", "head", "title", "template", "iframe", "object", "noscript"}
+
+
+class _Rich(HTMLParser):
+    """Keeps only RICH_TAGS (other tags dropped, their text kept), only http(s)
+    and mailto links, no attributes but href. Output is well-formed: tags are
+    closed in order, stray closers ignored, loose text wrapped in <p>."""
+
+    def __init__(self, styled):
+        super().__init__(convert_charrefs=True)
+        self.styled, self.out, self.stack, self.skip = styled, [], [], 0
+
+    def _open(self, tag, href=None):
+        if self.styled:
+            style = {
+                "p": f"margin:0 0 14px;font:17px/1.6 {FONT};color:{TEXT};",
+                "a": f"color:{RALLY_GREEN};text-decoration:underline;",
+                "ul": f"margin:0 0 14px;padding-left:22px;font:17px/1.6 {FONT};color:{TEXT};",
+                "ol": f"margin:0 0 14px;padding-left:22px;font:17px/1.6 {FONT};color:{TEXT};",
+                "li": "margin:0 0 4px;",
+            }.get(tag)
+            cls = {"p": "dm-t", "a": "dm-g", "ul": "dm-t", "ol": "dm-t"}.get(tag)
+        else:
+            style = cls = None
+        attrs = ""
+        if href:
+            attrs += f' href="{esc(href)}"'
+        if cls:
+            attrs += f' class="{cls}"'
+        if style:
+            attrs += f' style="{style}"'
+        self.out.append(f"<{tag}{attrs}>")
+
+    def _ensure_block(self):
+        if not self.stack:
+            self._open("p")
+            self.stack.append("p")
+
+    def handle_starttag(self, tag, attrs):
+        if tag in _RICH_DROP:
+            self.skip += 1
+            return
+        if self.skip or tag not in RICH_TAGS:
+            if tag == "div" and self.stack == ["p"]:
+                self.handle_endtag("p")
+            return
+        if tag == "br":
+            self._ensure_block()
+            self.out.append("<br>")
+            return
+        if tag in ("p", "ul", "ol"):
+            # Block elements live at the top level only.
+            while self.stack:
+                self.out.append(f"</{self.stack.pop()}>")
+        elif tag == "li":
+            if not self.stack or self.stack[0] not in ("ul", "ol"):
+                while self.stack:
+                    self.out.append(f"</{self.stack.pop()}>")
+                self._open("ul")
+                self.stack.append("ul")
+            while len(self.stack) > 1:
+                self.out.append(f"</{self.stack.pop()}>")
+        else:
+            self._ensure_block()
+            if tag in self.stack:
+                return  # no nesting a tag in itself
+        href = None
+        if tag == "a":
+            href = (dict(attrs).get("href") or "").strip()
+            if not re.match(r"(?i)^(https?://|mailto:)", href):
+                return  # a link with nowhere safe to go is just its text
+        self._open(tag, href)
+        self.stack.append(tag)
+
+    def handle_startendtag(self, tag, attrs):
+        if tag == "br":
+            self.handle_starttag(tag, attrs)
+
+    def handle_endtag(self, tag):
+        if tag in _RICH_DROP:
+            self.skip = max(0, self.skip - 1)
+            return
+        if tag == "div" and self.stack and self.stack[0] == "p":
+            tag = "p"   # a <div> line from an editor ends its paragraph
+        if self.skip or tag not in self.stack:
+            return
+        while self.stack:
+            t = self.stack.pop()
+            self.out.append(f"</{t}>")
+            if t == tag:
+                break
+
+    def handle_data(self, data):
+        if self.skip or not data:
+            return
+        if not data.strip():
+            if self.stack:
+                self.out.append(" ")
+            return
+        if self.stack and self.stack[0] in ("ul", "ol") and len(self.stack) == 1:
+            self.handle_starttag("li", [])
+        self._ensure_block()
+        self.out.append(esc(re.sub(r"\s+", " ", data)))
+
+    def result(self):
+        self.close()
+        while self.stack:
+            self.out.append(f"</{self.stack.pop()}>")
+        h = "".join(self.out)
+        # Empty paragraphs and list items say nothing.
+        prev = None
+        while prev != h:
+            prev = h
+            h = re.sub(r"<(p|li|ul|ol|strong|b|em|i)\b[^>]*>(\s|<br>)*</\1>", "", h)
+        return h.strip()
+
+
+def rich_html(s, styled=False):
+    """The allowlisted form of rich text s; styled=True adds the email's inline styles."""
+    p = _Rich(styled)
+    p.feed(s or "")
+    return p.result()
+
+
+def rich_text(s):
+    """Rich text as one plain line (for checks and fallbacks)."""
+    return clean(re.sub(r"</(p|li)>|<br>", " ", rich_html(s)))
+
+
+def text_to_rich(s):
+    """Plain text as rich text: blank lines become paragraphs."""
+    paras = [p.strip() for p in re.split(r"\n\s*\n", s or "") if p.strip()]
+    return "".join(f"<p>{esc(clean(p))}</p>" for p in paras)
+
+
+def rich_signature(s):
+    """The tags and links of rich text, in order — what a spelling fix must keep."""
+    return re.findall(r"<(/?[a-z]+)(?: href=\"([^\"]*)\")?", rich_html(s))
+
+
+def intro_rich(issue):
+    """An issue's intro as rich text, whichever form it was stored in."""
+    if isinstance(issue.get("intro_html"), str):
+        return rich_html(issue["intro_html"])
+    return text_to_rich(issue.get("intro", ""))
 
 
 def reader_url(category: str, raw_title: str) -> str:
@@ -637,12 +794,12 @@ def cry_story_link(story, url_to_article):
 # ─────────────────────────────────────────────────────────────────────────────
 # AI micro-copy (with safe fallbacks)
 # ─────────────────────────────────────────────────────────────────────────────
-def make_intro(items):
+def make_intro(items, context="from the past week"):
     lines = "\n".join(f"{i+1}. {clean(a.get('title',''))}" for i, a in enumerate(items))
     try:
         return ai(
             "Write a single warm paragraph (2–3 sentences) that briefly previews "
-            "the four good-news stories below, from the past week, for the top of a "
+            f"the four good-news stories below, {context}, for the top of a "
             "positive-news email that arrives on Saturday morning. Flow them together "
             "naturally; do NOT use a list. Do not write ‘newsletter’ or ‘in this edition’.\n\n"
             + lines,
@@ -721,7 +878,8 @@ def safe_href(u):
 
 def issue_from_parts(featured, more, labels, intro, cry, friends, url_to_article,
                      used_urls=None, themed=None, world=None, closing=None,
-                     subject=None, issue_date=None):
+                     subject=None, issue_date=None, progress_section=None,
+                     story_mode="week", theme=""):
     """Turn the picked articles and the AI copy into an issue dict."""
     issue_date = issue_date or datetime.datetime.now(TZ).date()
     cry_out = None
@@ -736,11 +894,15 @@ def issue_from_parts(featured, more, labels, intro, cry, friends, url_to_article
         cry_out = {"heading": DEFAULT_HEADINGS["cry_heading"], "note": DEFAULT_HEADINGS["cry_note"],
                    "content": clean(cry["content"]), "stories": stories}
     return {
-        "version": 1,
+        "version": 2,
         "issue_date": issue_date.isoformat(),
+        "story_mode": story_mode,
+        "theme": theme or "",
         "date_label": issue_date.strftime("%A, %B %-d, %Y"),
         "subject": subject or build_subject(featured),
         "intro": intro,
+        "intro_html": text_to_rich(intro),
+        "progress": progress_section,
         "featured": {"title": clean(featured.get("title", "")),
                      "source": clean(featured.get("source", "")),
                      "summary": clean(featured.get("summary") or featured.get("content") or ""),
@@ -797,6 +959,13 @@ def apply_edits(draft, edits):
                 "friends_heading", "friends_intro"):
         if key in e:
             out[key] = _edit_text(e[key], out.get(key, ""), key)
+    if "intro" in e and "intro_html" not in e:
+        out["intro_html"] = text_to_rich(out["intro"])
+    if isinstance(e.get("intro_html"), str):
+        out["intro_html"] = rich_html(e["intro_html"])
+        out["intro"] = rich_text(out["intro_html"])
+    if isinstance(e.get("progress"), dict) and out.get("progress"):
+        out["progress"] = apply_progress_edits(out["progress"], e["progress"])
     if "featured_title" in e:
         out["featured"]["title"] = _edit_text(e["featured_title"], out["featured"]["title"], "title")
     if out.get("cry"):
@@ -827,6 +996,51 @@ def apply_edits(draft, edits):
     return out
 
 
+def apply_progress_edits(prog, pe):
+    """Signs of Progress as edited in Studio.
+
+    Each of the three slots names a chart by id — one the draft offered (its
+    three, or an alternate) — or is a chart the editor made ("custom"). A line
+    may be reworded, but only with numbers the chart's own data supports;
+    otherwise the chart keeps its drafted line. At least one chart must be
+    worldwide, else the drafted charts stay."""
+    out = copy.deepcopy(prog)
+    pool = {c["id"]: c for c in prog.get("items", []) + prog.get("alternates", [])}
+    if "heading" in pe:
+        out["heading"] = _edit_text(pe["heading"], prog.get("heading") or PROGRESS_HEADING, "progress_heading")
+    rows = pe.get("items")
+    if not isinstance(rows, list):
+        return out
+    items, seen = [], set()
+    for i, ed in enumerate(rows[:3]):
+        if not isinstance(ed, dict):
+            ed = {}
+        if ed.get("ref") == "custom":
+            item = progress.custom_item(ed)
+            if item and progress.unverified_numbers(item["line"], item):
+                print(f"[warn] custom chart line has numbers its data doesn't support; left out: {item['line']}",
+                      file=sys.stderr)
+                item = None
+        else:
+            base = pool.get(ed.get("ref")) or (prog["items"][i] if i < len(prog.get("items", [])) else None)
+            item = copy.deepcopy(base) if base else None
+            if item and isinstance(ed.get("line"), str):
+                line = clean(ed["line"])[:160]
+                if line and not progress.unverified_numbers(line, item):
+                    item["line"] = line
+                elif line:
+                    print(f"[warn] edited line for {item['id']} has unsupported numbers; kept the drafted one",
+                          file=sys.stderr)
+        if item and item["id"] not in seen:
+            seen.add(item["id"])
+            items.append(item)
+    if not items or not any(c.get("world") for c in items):
+        print("[warn] edited Signs of Progress has no worldwide chart; keeping the drafted charts", file=sys.stderr)
+        return {**out, "items": prog.get("items", [])}
+    out["items"] = items
+    return out
+
+
 # ─────────────────────────────────────────────────────────────────────────────
 # Spelling and grammar check of the edited version
 # ─────────────────────────────────────────────────────────────────────────────
@@ -834,9 +1048,14 @@ def _check_fields(issue, draft):
     """(path, text) for every string the check should read: all the AI-written
     copy, plus anything an editor changed. A publisher's headline left as it was
     is the publisher's, and is left alone."""
-    always = {("intro",), ("closing",), ("cry", "content")}
-    paths = [("subject",), ("intro",), ("closing",), ("more_heading",), ("world_heading",),
+    intro = ("intro_html",) if isinstance(issue.get("intro_html"), str) else ("intro",)
+    always = {intro, ("closing",), ("cry", "content")}
+    paths = [("subject",), intro, ("closing",), ("more_heading",), ("world_heading",),
              ("friends_heading",), ("friends_intro",), ("featured", "title")]
+    if issue.get("progress"):
+        paths.append(("progress", "heading"))
+        for i, _ in enumerate(issue["progress"].get("items", [])):
+            paths.append(("progress", "items", i, "line"))
     if issue.get("cry"):
         paths += [("cry", "heading"), ("cry", "note"), ("cry", "content")]
     for i, _ in enumerate(issue.get("more", [])):
@@ -902,7 +1121,8 @@ def check_issue(issue, draft):
             "positive-news email that a human editor has already written and approved. "
             "Fix ONLY spelling, grammar, punctuation and typos. Do NOT rephrase, shorten, "
             "expand, change the tone or the meaning, or alter names, numbers or facts. Keep "
-            "the writer’s variety of English (British or American). If a value is already "
+            "the writer’s variety of English (British or American). Some values are HTML: keep "
+            "every tag and link exactly as it is and fix only the words. If a value is already "
             "correct, return it unchanged. Reply with ONLY a JSON object with exactly the "
             "same keys.\n\n" + json.dumps(payload, ensure_ascii=False),
             max_tokens=4000, temperature=0, validate=validate)
@@ -912,6 +1132,23 @@ def check_issue(issue, draft):
     changed = 0
     for i, (path, before) in enumerate(fields):
         after = got.get(str(i))
+        if path == ("intro_html",):
+            # Rich text: the fix must keep every tag and link exactly.
+            ok = (isinstance(after, str) and rich_signature(after) == rich_signature(before)
+                  and _plausible_fix(rich_text(before), rich_text(after)))
+            if ok:
+                fixed = rich_html(after)
+                changed += fixed != rich_html(before)
+                out["intro_html"], out["intro"] = fixed, rich_text(fixed)
+            else:
+                print("[warn] check reply for the intro changed its formatting or wording; kept as written",
+                      file=sys.stderr)
+            continue
+        if path[0] == "progress" and isinstance(after, str) and \
+                progress.NUM_RE.findall(after) != progress.NUM_RE.findall(before):
+            print(f"[warn] check reply changed the numbers in {'.'.join(map(str, path))}; kept as written",
+                  file=sys.stderr)
+            continue
         if _plausible_fix(before, after):
             if after.strip() != before:
                 changed += 1
@@ -940,9 +1177,48 @@ def build_html(featured, more, labels, intro, cry, friends, url_to_article, used
                                         world=world, closing=closing))
 
 
+PROGRESS_HEADING = "Signs of Progress"
+
+
+def render_progress(prog):
+    """Three minimalist line charts side by side, each with one short line and
+    its source under it. The charts are PNGs (email clients drop SVG); the alt
+    text says what the chart shows, for readers with images off."""
+    items = [c for c in (prog or {}).get("items", []) if c.get("line")]
+    if not items:
+        return ""
+    cells = ""
+    width = f"{100 / len(items):.2f}%"
+    for c in items:
+        href = esc(safe_href(c.get("url")))
+        img = ""
+        if c.get("chart_url"):
+            src = c["chart_url"]
+            src = src if src.startswith("data:image/png;base64,") else safe_href(src)
+            img = (f'<a href="{href}" style="text-decoration:none;">'
+                   f'<img src="{esc(src)}" width="{progress.CHART_W}" height="{progress.CHART_H}" alt="{esc(c.get("alt") or c["line"])}" '
+                   f'style="display:block;margin:0 auto;width:100%;max-width:{progress.CHART_W}px;height:auto;border:0;"></a>')
+        source = c.get("source") or "Source"
+        cells += (
+            f'<td width="{width}" valign="top" align="center" style="padding:0 8px;text-align:center;">'
+            f'{img}'
+            f'<div class="dm-t" style="padding:8px 0 6px;font:600 14px/1.35 {FONT};color:{TEXT};">{esc(c["line"])}</div>'
+            f'<a href="{href}" class="dm-m" style="font:11.5px/1.4 {FONT};color:#6B6B6B;text-decoration:underline;">{esc(source)}</a>'
+            f'</td>'
+        )
+    heading = esc((prog or {}).get("heading") or PROGRESS_HEADING)
+    return (
+        f'<tr><td class="dm-r" style="padding:18px 0 0;border-top:1px solid {RULE};"></td></tr>'
+        f'<tr><td class="dm-t" style="padding:0 0 14px;font:bold 20px/1.3 {SERIF};color:{TEXT};">{heading}</td></tr>'
+        f'<tr><td class="dm-r" style="padding:0 0 22px;border-bottom:1px solid {RULE};">'
+        f'<table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="table-layout:fixed;">'
+        f'<tr>{cells}</tr></table></td></tr>'
+        f'<tr><td style="padding:0 0 28px;"></td></tr>'
+    )
+
+
 def render_html(issue):
     today = issue.get("date_label") or datetime.date.today().strftime("%A, %B %-d, %Y")
-    intro = issue.get("intro", "")
     fe = issue["featured"]
     f_title, f_source, f_summary = fe.get("title", ""), fe.get("source", ""), fe.get("summary", "")
     f_url = safe_href(fe.get("url"))
@@ -1062,10 +1338,12 @@ def render_html(issue):
         if closing else ""
     )
 
+    intro_html = rich_html(intro_rich(issue), styled=True)
     intro_block = (
-        f'<tr><td class="dm-t" style="padding:0 0 26px;font:17px/1.6 {FONT};color:{TEXT};">{esc(intro)}</td></tr>'
-        if intro else ""
+        f'<tr><td class="dm-t" style="padding:0 0 12px;font:17px/1.6 {FONT};color:{TEXT};">{intro_html}</td></tr>'
+        if intro_html else ""
     )
+    progress_block = render_progress(issue.get("progress"))
 
     # AI transparency note — only on the unedited AI version.
     ai_note_block = ""
@@ -1107,8 +1385,11 @@ def render_html(issue):
   </td></tr>
   <tr><td align="center" class="dm-m" style="padding:0 0 22px;font:13px/1.4 {FONT};color:{MUTED};letter-spacing:.3px;">{today}</td></tr>
 
-  <!-- Intro paragraph -->
+  <!-- Intro -->
   {intro_block}
+
+  <!-- Signs of Progress -->
+  {progress_block}
 
   <!-- Featured -->
   {img_block}
@@ -1282,10 +1563,156 @@ def require_api_key():
         sys.exit(1)
 
 
-def compose_issue(issue_date):
-    """Pick the week's stories, write the AI copy, return the AI version."""
-    news = week_of_news(get_json(NEWS_URL, limit=NEWS_FETCH_LIMIT))
-    print(f"{len(news)} stories from the past {WEEK_DAYS} days.")
+# ─────────────────────────────────────────────────────────────────────────────
+# Which stories an issue draws on
+# ─────────────────────────────────────────────────────────────────────────────
+# week       the past 7 days (every Friday's automatic draft)
+# evergreen  the past 30 days, only stories that don't date — for an issue
+#            drafted weeks ahead from Studio's calendar
+# theme      the past 30 days, only stories that fit an editor's theme
+STORY_MODES = ("week", "evergreen", "theme")
+POOL_DAYS = 30
+POOL_FETCH_LIMIT = 2500
+POOL_SCAN = 400          # stories the AI reads when filtering a 30-day pool
+MIN_THEMED_STORIES = 6   # fewer fits than this and the issue is topped up
+
+
+def story_url(a):
+    return reader_url(a.get("category", ""), a.get("title", ""))
+
+
+def _ai_filter(news, instruction, limit=POOL_SCAN, batch=80):
+    """The stories the AI says fit `instruction`, in their original order.
+    None if every call failed (so callers can tell 'none fit' from 'no answer')."""
+    keep, answered = [], False
+    pool = news[:limit]
+    for start in range(0, len(pool), batch):
+        part = pool[start:start + batch]
+        try:
+            got = _ai_json(
+                instruction + "\n\nStories:\n" + _numbered(part)
+                + '\n\nReply with ONLY a JSON object {"keep": [story numbers]}.', max_tokens=400)
+            answered = True
+            nums = {int(n) for n in got.get("keep", []) if str(n).strip().isdigit()}
+            keep += [a for i, a in enumerate(part) if i + 1 in nums]
+        except Exception as e:
+            print(f"[warn] story filter batch failed: {e}", file=sys.stderr)
+    return keep if answered else None
+
+
+def story_pool(mode, theme="", used_urls=()):
+    """(stories, context for the intro) for an issue."""
+    used = set(used_urls or ())
+    if mode == "week":
+        news = week_of_news(get_json(NEWS_URL, limit=NEWS_FETCH_LIMIT))
+        news = [a for a in news if story_url(a) not in used]
+        print(f"{len(news)} stories from the past {WEEK_DAYS} days.")
+        return news, "from the past week"
+    news = week_of_news(get_json(NEWS_URL, limit=POOL_FETCH_LIMIT), days=POOL_DAYS)
+    news = [a for a in news if not _is_original(a) and story_url(a) not in used]
+    print(f"{len(news)} stories from the past {POOL_DAYS} days not used in nearby issues.")
+    if mode == "theme":
+        fits = _ai_filter(news, "Below are numbered good-news stories. Keep ONLY the ones that clearly "
+                                f"fit this theme: “{theme}”. Leave out anything that is only loosely related.")
+        if fits is None:
+            words = [w for w in re.findall(r"[a-z]{4,}", theme.lower())]
+            fits = [a for a in news if any(w in f"{a.get('title', '')} {_summary(a)}".lower() for w in words)]
+        print(f"{len(fits)} stories fit the theme “{theme}”.")
+        if len(fits) < MIN_THEMED_STORIES:
+            print(f"[warn] only {len(fits)} stories fit the theme; topping up with other recent stories.",
+                  file=sys.stderr)
+            fits += [a for a in news if a not in fits]
+        return fits, f"all on the theme of “{theme}”"
+    # evergreen
+    lasting = _ai_filter(news, "Below are numbered good-news stories. An email will send some of them "
+                               "a few weeks from now. Keep ONLY the stories that will still read as fresh "
+                               "and accurate then: discoveries, long-running trends, people and places, "
+                               "achievements. Leave out anything tied to a date, an upcoming or "
+                               "just-happened event, a sale, a match result, or breaking news.")
+    if lasting is None or len(lasting) < MIN_THEMED_STORIES:
+        print("[warn] evergreen filter gave too few stories; using the whole pool.", file=sys.stderr)
+        lasting = (lasting or []) + [a for a in news if a not in (lasting or [])]
+    print(f"{len(lasting)} evergreen stories.")
+    return lasting, "a few of the brightest recent stories"
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Signs of Progress: picking and the chart images
+# ─────────────────────────────────────────────────────────────────────────────
+def make_progress(issue_date, used_ids=()):
+    """The section for an issue: three charts and alternates, or None."""
+    try:
+        cands = progress.candidates()
+    except Exception as e:
+        print(f"[warn] Signs of Progress failed: {e}", file=sys.stderr)
+        return None
+    items, alts = progress.pick(cands, str(issue_date), used_keys=used_ids)
+    if not items:
+        print("[warn] no worldwide chart passed today; Signs of Progress left out.", file=sys.stderr)
+        return None
+    print("Signs of Progress: " + " | ".join(c["line"] for c in items))
+    return {"heading": PROGRESS_HEADING, "items": items, "alternates": alts}
+
+
+_chart_cache = {}
+
+
+def store_chart(png):
+    """A URL for a chart image: stored on rally.news when the job has its key,
+    else (a local preview) inline."""
+    key = hashlib.sha256(png).hexdigest()
+    if key in _chart_cache:
+        return _chart_cache[key]
+    url = "data:image/png;base64," + base64.b64encode(png).decode()
+    if BRIGHTSPOTS_API_KEY:
+        status, body = bs_api("POST", "chart", png=base64.b64encode(png).decode())
+        if status == 200 and body.get("url"):
+            url = body["url"]
+        else:
+            raise RuntimeError(f"storing a chart failed: HTTP {status} {body}")
+    _chart_cache[key] = url
+    return url
+
+
+def attach_charts(issue):
+    """Draw (or redraw) the chart of every Signs of Progress item in the issue
+    whose points have no image yet. Changes issue in place and returns it."""
+    prog = issue.get("progress")
+    for c in (prog or {}).get("items", []):
+        pts = [float(v) for _, v in c.get("points") or []]
+        if len(pts) < 2:
+            continue
+        key = hashlib.sha256(json.dumps(pts).encode()).hexdigest()[:16]
+        if c.get("chart_url") and c.get("chart_key") == key:
+            continue
+        try:
+            c["chart_url"] = store_chart(progress.chart_png(pts))
+            c["chart_key"] = key
+        except Exception as e:
+            print(f"[warn] chart for {c.get('id')} not drawn: {e}", file=sys.stderr)
+    return issue
+
+
+def recheck_progress(issue):
+    """Before a send: re-verify the drafted charts against today's data."""
+    prog = issue.get("progress")
+    if not prog or not prog.get("items"):
+        return issue
+    try:
+        items = progress.recheck(prog["items"], prog.get("alternates", []))
+    except Exception as e:
+        print(f"[warn] re-checking Signs of Progress failed; sending as drafted: {e}", file=sys.stderr)
+        return issue
+    if items != prog["items"]:
+        prog = dict(prog, items=items)
+        issue = dict(issue, progress=prog if items else None)
+    return issue
+
+
+def compose_issue(issue_date, story_mode="week", theme="", used=None):
+    """Pick the stories, write the AI copy, pick the charts; the AI version."""
+    used = used or {}
+    news, context = story_pool(story_mode, theme, used.get("stories"))
     featured, more = pick_articles(news)
     if not featured:
         print("No articles available — aborting.", file=sys.stderr)
@@ -1297,12 +1724,14 @@ def compose_issue(issue_date):
         cry = parse_api_entry((get_json(RALLYING_URL, limit=1) or [None])[0])
     except Exception as e:
         print(f"[warn] rallying cry fetch failed: {e}", file=sys.stderr); cry = None
+    if story_mode != "week":
+        cry = None   # the Rallying Cry is this week's; an issue drafted ahead goes without
     try:
         friends = pick_friends((get_json(FRIENDS_URL, action="list") or {}).get("friends") or [])
     except Exception as e:
         print(f"[warn] friends fetch failed: {e}", file=sys.stderr); friends = []
 
-    intro = make_intro([featured] + more)
+    intro = make_intro([featured] + more, context)
     labels = make_labels(more)
     closing = make_closing([featured] + more)
 
@@ -1320,8 +1749,13 @@ def compose_issue(issue_date):
     print("Themes: " + ", ".join(t for t, _ in themed))
     print("Regions: " + ", ".join(r for r, _ in world))
 
-    return issue_from_parts(featured, more, labels, intro, cry, friends, url_to_article, used_urls,
-                            themed=themed, world=world, closing=closing, issue_date=issue_date)
+    issue = issue_from_parts(featured, more, labels, intro, cry, friends, url_to_article, used_urls,
+                             themed=themed, world=world, closing=closing, issue_date=issue_date,
+                             progress_section=make_progress(issue_date, used.get("progress")),
+                             story_mode=story_mode, theme=theme)
+    if story_mode != "week":
+        issue["more_heading"] = "More Good News"
+    return attach_charts(issue)
 
 
 def run_preview():
@@ -1333,21 +1767,59 @@ def run_preview():
     print(f"Subject: {issue['subject']}")
 
 
-def run_draft():
-    """Friday morning: store Saturday's AI version for Studio to edit."""
-    require_api_key()
-    issue_date = issue_date_for("draft").isoformat()
-    status, existing = bs_api("GET", "issue", issue_date=issue_date)
-    if status == 200 and existing.get("issue") and not existing["issue"].get("replaceable"):
-        print(f"The {issue_date} issue already has edits or has gone out — leaving it alone.")
-        return
-    issue = compose_issue(datetime.date.fromisoformat(issue_date))
-    status, body = bs_api("POST", "draft", issue_date=issue_date, draft=issue, draft_html=render_html(issue))
+REQUESTS_ONLY = os.environ.get("REQUESTS_ONLY", "").strip() not in ("", "0", "false", "False")
+
+
+def draft_issue(issue_date, story_mode="week", theme="", source="auto"):
+    """Compose one issue and store it as its AI draft. True if stored."""
+    status, used = bs_api("GET", "used", issue_date=issue_date)
     if status != 200:
-        print(f"Storing the draft failed: HTTP {status} {body}", file=sys.stderr)
-        sys.exit(1)
-    print(f"Draft for {issue_date} is ready in Studio ▸ Promotion ▸ Bright Spots.")
+        print(f"[warn] couldn't read what nearby issues used ({status}); not de-duplicating.", file=sys.stderr)
+        used = {}
+    issue = compose_issue(datetime.date.fromisoformat(issue_date), story_mode, theme, used)
+    status, body = bs_api("POST", "draft", issue_date=issue_date, draft=issue,
+                          draft_html=render_html(issue), draft_source=source,
+                          story_mode=story_mode, theme=theme)
+    if status != 200:
+        print(f"Storing the {issue_date} draft failed: HTTP {status} {body}", file=sys.stderr)
+        return False
+    print(f"Draft for {issue_date} ({story_mode}{': ' + theme if theme else ''}) is ready in Studio.")
     print(f"Subject: {issue['subject']}")
+    return True
+
+
+def run_draft():
+    """Friday morning: draft tomorrow's issue (unless an editor already
+    arranged one), then any drafts requested from Studio's calendar.
+    With REQUESTS_ONLY (a dispatch from Studio) only the requests."""
+    require_api_key()
+    ok = True
+    if not REQUESTS_ONLY:
+        issue_date = issue_date_for("draft").isoformat()
+        status, existing = bs_api("GET", "issue", issue_date=issue_date)
+        row = existing.get("issue") if status == 200 else None
+        if row and row.get("draft") and not row.get("replaceable"):
+            print(f"The {issue_date} issue already has edits or has gone out — leaving it alone.")
+        elif row and row.get("draft_source") == "studio" and row.get("draft"):
+            print(f"The {issue_date} issue was drafted from Studio — leaving it alone.")
+        elif row and row.get("request_state") == "pending":
+            print(f"The {issue_date} issue has a draft requested from Studio; drafting that below.")
+        else:
+            ok = draft_issue(issue_date) and ok
+    status, body = bs_api("POST", "claim_drafts")
+    for req in (body.get("requests") or []) if status == 200 else []:
+        d, mode, theme = req["issue_date"], req.get("story_mode") or "week", req.get("theme") or ""
+        print(f"Requested from Studio: {d} ({mode}{': ' + theme if theme else ''})")
+        try:
+            stored = draft_issue(d, mode, theme, source="studio")
+            if not stored:
+                bs_api("POST", "draft_failed", issue_date=d, error="Storing the draft failed.")
+        except BaseException as e:   # sys.exit from compose_issue included
+            bs_api("POST", "draft_failed", issue_date=d, error=str(e)[:500] or "Drafting failed.")
+            stored = False
+        ok = stored and ok
+    if not ok:
+        sys.exit(1)
 
 
 def edited_version(row):
@@ -1369,6 +1841,7 @@ def run_check():
         return
     edited = apply_edits(row["draft"], row.get("edits") or {})
     checked, model = check_issue(edited, row["draft"])
+    attach_charts(checked)
     status, body = bs_api("POST", "checked", issue_date=row["issue_date"],
                           revision=row["edit_revision"], checked=checked,
                           checked_html=render_html(checked), model=model or "")
@@ -1390,12 +1863,14 @@ def run_send():
         print(f"Reading the {issue_date} issue failed: HTTP {status} {body}", file=sys.stderr)
         sys.exit(1)
     row = body.get("issue")
-    if not row:
+    if not row or not row.get("draft"):
         # No draft (the Friday job didn't run): build the AI version now and
         # store it, so the send is recorded like any other.
         print(f"No draft for {issue_date}; building one now.")
-        issue = compose_issue(datetime.date.fromisoformat(issue_date))
-        status, body = bs_api("POST", "draft", issue_date=issue_date, draft=issue, draft_html=render_html(issue))
+        status, used = bs_api("GET", "used", issue_date=issue_date)
+        issue = compose_issue(datetime.date.fromisoformat(issue_date), used=used if status == 200 else {})
+        status, body = bs_api("POST", "draft", issue_date=issue_date, draft=issue, draft_html=render_html(issue),
+                              draft_source="auto", story_mode="week", theme="")
         if status != 200:
             print(f"Storing the draft failed: HTTP {status} {body}", file=sys.stderr)
             sys.exit(1)
@@ -1416,6 +1891,7 @@ def run_send():
     else:
         issue, version = row["draft"], "ai"
         print("No edits were submitted; sending the AI version.")
+    issue = attach_charts(recheck_progress(issue))
     html_out = render_html(issue)
     earlier = already_sent_campaign(issue_date)
     if earlier:
