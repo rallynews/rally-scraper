@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Bright Spots — the weekly newsletter for Rally News, sent every Saturday.
+Bright Spots — the weekly newsletter for Rally News, sent every Monday.
 
 Philosophy: AI-compiled, NOT AI-generated. Real, human-written journalism that
 the scraper surfaced over the past week is poured into a fixed template. An LLM
@@ -13,13 +13,13 @@ newsletters listed in Studio ▸ Promotion ▸ Swaps ("Friends of The Bright Spo
 
 The week, run by cron-job.org through the GitHub API (see BRIGHTSPOTS-CRON.md):
 
-  MODE=draft  Friday morning. Builds the AI version of Saturday's issue and
+  MODE=draft  Friday morning. Builds the AI version of Monday's issue and
               stores it on rally.news (api/brightspots.php), where it appears in
               Studio ▸ Promotion ▸ Bright Spots with every piece of copy editable.
-  MODE=check  Started by Studio when an editor submits, until Saturday 00:00
+  MODE=check  Started by Studio when an editor submits, until Monday 00:00
               Berlin time. Applies the edits, runs a spelling and grammar check
               (AI_MODELS, Mistral first) and stores the finished edited version.
-  MODE=send   Saturday 11:00 Berlin time (the default mode). Sends the edited
+  MODE=send   Monday 11:00 Berlin time (the default mode). Sends the edited
               version if one was submitted in time — without the AI notice at
               the foot — or else the unedited AI version, with it. If the check
               never ran it runs here. A day's issue is only ever sent once.
@@ -74,8 +74,12 @@ BRIGHTSPOTS_URL = f"{API_BASE}/brightspots.php"
 BRIGHTSPOTS_API_KEY = os.environ.get("BRIGHTSPOTS_API_KEY", "")
 
 # Bright Spots runs on Berlin time: drafted Friday morning, editable until
-# Saturday 00:00, sent Saturday 11:00. ZoneInfo handles CET/CEST.
+# Monday 00:00, sent Monday 11:00. ZoneInfo handles CET/CEST.
 TZ = ZoneInfo("Europe/Berlin")
+# The day every issue goes out (date.weekday(): Monday is 0). Until December
+# 2026 it was Saturday. api/brightspots.php (BS_ISSUE_WEEKDAY) must match.
+ISSUE_WEEKDAY = 0
+ISSUE_DAY = "Monday"
 # How far back the issue's stories reach. The API is newest-first, ~60 a day.
 WEEK_DAYS = 7
 NEWS_FETCH_LIMIT = 800
@@ -564,13 +568,13 @@ def week_of_news(news, now=None, days=WEEK_DAYS):
 
 
 def issue_date_for(mode, now=None):
-    """The Saturday an issue belongs to, as a date (Berlin time).
+    """The issue day (Monday) an issue belongs to, as a date (Berlin time).
 
-    A draft is for the coming Saturday (tomorrow, on Friday). A send is for
-    today; run_send refuses to send on any day but Saturday."""
+    A draft is for the coming Monday (three days ahead, on Friday). A send is
+    for today; run_send refuses to send on any other day."""
     today = (now or datetime.datetime.now(TZ)).astimezone(TZ).date()
     if mode == "draft":
-        return today + datetime.timedelta(days=(5 - today.weekday()) % 7)
+        return today + datetime.timedelta(days=(ISSUE_WEEKDAY - today.weekday()) % 7)
     return today
 
 
@@ -798,18 +802,18 @@ def make_intro(items, context="from the past week"):
         return ai(
             "Write a single warm paragraph (2–3 sentences) that briefly previews "
             f"the four good-news stories below, {context}, for the top of a "
-            "positive-news email that arrives on Saturday morning. Flow them together "
+            f"positive-news email that arrives on {ISSUE_DAY} morning. Flow them together "
             "naturally; do NOT use a list. Do not write ‘newsletter’ or ‘in this edition’.\n\n"
             + lines,
             max_tokens=180,
         )
     except Exception as e:
         print(f"[warn] intro AI failed: {e}", file=sys.stderr)
-        return ("A few bright spots to start your weekend — a handful of genuinely good "
+        return ("A few bright spots to start your week — a handful of genuinely good "
                 "stories from trusted newsrooms around the world this week.")
 
 
-CLOSING_FALLBACK = "That’s it for this week. Thanks for reading, and have a bright weekend."
+CLOSING_FALLBACK = "That’s it for this week. Thanks for reading, and have a bright week ahead."
 
 
 def make_closing(items):
@@ -817,7 +821,7 @@ def make_closing(items):
     try:
         return ai(
             "Write a warm one- or two-sentence sign-off for the end of a weekly "
-            "positive-news email that arrives on Saturday morning. You may nod to one "
+            f"positive-news email that arrives on {ISSUE_DAY} morning. You may nod to one "
             "of the stories below, but do not summarise them. Do not write "
             "‘newsletter’, do not sign a name, no emoji.\n\n" + lines,
             max_tokens=90,
@@ -1787,7 +1791,7 @@ def draft_issue(issue_date, story_mode="week", theme="", source="auto"):
 
 
 def run_draft():
-    """Friday morning: draft tomorrow's issue (unless an editor already
+    """Friday morning: draft Monday's issue (unless an editor already
     arranged one), then any drafts requested from Studio's calendar.
     With REQUESTS_ONLY (a dispatch from Studio) only the requests."""
     require_api_key()
@@ -1857,16 +1861,16 @@ def berlin_today():
 
 
 def run_send():
-    """Saturday 11:00: send the edited version if one was submitted, else the AI one."""
+    """Monday 11:00: send the edited version if one was submitted, else the AI one."""
     require_api_key()
-    # Bright Spots goes out on Saturdays only. A send started on another day (a
+    # Bright Spots goes out on Mondays only. A send started on another day (a
     # cron job on the wrong day) used to build and send a fresh AI issue for
-    # that day, passing over the Saturday issue and its edits. Now it sends
+    # that day, passing over the real issue and its edits. Now it sends
     # nothing and fails, so the run shows red in GitHub Actions.
     today = berlin_today()
-    if today.weekday() != 5:
+    if today.weekday() != ISSUE_WEEKDAY:
         print(f"Not sending: today is {today:%A %d %B} (Berlin time), and Bright Spots goes out on "
-              "Saturdays only. Check the cron-job.org send job is set to Saturday 11:00, "
+              f"{ISSUE_DAY}s only. Check the cron-job.org send job is set to {ISSUE_DAY} 11:00, "
               "timezone Europe/Berlin (see BRIGHTSPOTS-CRON.md, step 5).", file=sys.stderr)
         sys.exit(1)
     issue_date = issue_date_for("send").isoformat()
