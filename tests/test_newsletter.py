@@ -224,13 +224,11 @@ class CheckTests(unittest.TestCase):
 class ScheduleTests(unittest.TestCase):
     def test_issue_dates(self):
         berlin = newsletter.TZ
-        fri = newsletter.datetime.datetime(2026, 12, 11, 8, 0, tzinfo=berlin)
-        sat = newsletter.datetime.datetime(2026, 12, 12, 11, 0, tzinfo=berlin)
-        wed = newsletter.datetime.datetime(2026, 12, 9, 11, 0, tzinfo=berlin)
-        self.assertEqual(str(newsletter.issue_date_for("draft", fri)), "2026-12-12")
-        self.assertEqual(str(newsletter.issue_date_for("send", sat)), "2026-12-12")
-        # A stray send on another day never uses up Saturday's issue.
-        self.assertEqual(str(newsletter.issue_date_for("send", wed)), "2026-12-09")
+        fri = newsletter.datetime.datetime(2026, 12, 18, 8, 0, tzinfo=berlin)
+        mon = newsletter.datetime.datetime(2026, 12, 21, 11, 0, tzinfo=berlin)
+        self.assertEqual(str(newsletter.issue_date_for("draft", fri)), "2026-12-21")
+        self.assertEqual(str(newsletter.issue_date_for("draft", mon)), "2026-12-21")
+        self.assertEqual(str(newsletter.issue_date_for("send", mon)), "2026-12-21")
 
     def test_week_of_news(self):
         now = newsletter.datetime.datetime(2026, 12, 11, 7, 0, tzinfo=newsletter.datetime.timezone.utc)
@@ -262,6 +260,24 @@ class TestSendOnce(unittest.TestCase):
                 return sent_status, {}
             return 200, {}
         return fake, calls
+
+    def setUp(self):
+        p = mock.patch.object(newsletter, "berlin_today", lambda: newsletter.datetime.date(2026, 12, 21))   # a Monday
+        p.start()
+        self.addCleanup(p.stop)
+
+    def test_never_sends_on_another_day(self):
+        fake, calls = self._api()
+        with mock.patch.object(newsletter, "BRIGHTSPOTS_API_KEY", "k"), \
+             mock.patch.object(newsletter, "bs_api", fake), \
+             mock.patch.object(newsletter, "berlin_today", lambda: newsletter.datetime.date(2026, 12, 19)), \
+             mock.patch.object(newsletter, "compose_issue") as compose, \
+             mock.patch.object(newsletter, "send_campaign") as send:
+            with self.assertRaises(SystemExit):
+                newsletter.run_send()
+        send.assert_not_called()
+        compose.assert_not_called()
+        self.assertEqual(calls, [])
 
     def test_skips_when_brevo_already_sent(self):
         fake, calls = self._api()

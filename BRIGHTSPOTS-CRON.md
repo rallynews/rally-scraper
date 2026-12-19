@@ -1,42 +1,44 @@
 # Bright Spots — weekly draft, edit, send
 
-Bright Spots goes out once a week, on **Saturday at 11:00 Berlin time**.
+Bright Spots goes out once a week, on **Monday at 11:00 Berlin time**. (Until
+December 2026 it went out on Saturdays. Issues not yet sent then moved to the
+following Monday by themselves.)
 
 | When (Berlin time) | What | Started by |
 | --- | --- | --- |
 | Friday 08:00 | `newsletter.py` (`mode=draft`) builds the AI version from the past 7 days of stories and stores it on rally.news. It appears in **Studio ▸ Promotion ▸ Bright Spots**. | cron-job.org — **new job** (step 4) |
-| Friday, until Saturday 00:00 | Editors change the copy and **Submit**. Each submit starts `mode=check`: a spelling and grammar check (Mistral first, then the scraper's other models). | Studio |
-| Saturday 11:00 | `mode=send`. If an edited version was submitted in time, the checked version goes out **without** the AI notice. Otherwise the AI version goes out **with** it. | cron-job.org — **your existing send job, moved** (step 5) |
+| Friday, until Monday 00:00 | Editors change the copy and **Submit**. Each submit starts `mode=check`: a spelling and grammar check (Mistral first, then the scraper's other models). | Studio |
+| Monday 11:00 | `mode=send`. If an edited version was submitted in time, the checked version goes out **without** the AI notice. Otherwise the AI version goes out **with** it. | cron-job.org — **your existing send job, moved** (step 5) |
 
 Some safety nets:
 
 - A send can never go out twice for the same day.
-- If the Friday job didn't run, the Saturday job builds the AI version itself.
+- If the Friday job didn't run, the Monday job builds the AI version itself.
 - If the check never ran, it runs during the send.
 - If every AI model fails, the edits go out exactly as written.
 
-Edits are refused after 00:00 Saturday. The rally.news API enforces this, not the browser.
+Edits are refused after 00:00 Monday. The rally.news API enforces this, not the browser.
 
 ### Drafting further ahead (the calendar)
 
-Studio ▸ Promotion ▸ Bright Spots shows a month of Saturdays, each marked
+Studio ▸ Promotion ▸ Bright Spots shows a month of Mondays, each marked
 *Nothing yet*, *AI draft*, *Edited draft*, *Edited · submitted*, *Drafting…* or
-*Sent*. Pick a future Saturday to draft it now:
+*Sent*. Pick a future Monday to draft it now:
 
 - **Evergreen stories**: the past 30 days, only stories that won't have dated.
 - **A theme**: the past 30 days, only stories that fit the theme the editor types.
-- **This week's stories**: the coming Saturday only.
+- **This week's stories**: the coming Monday only.
 
 Stories used in issues within five weeks either side are left out. Send times
-never change: every issue still goes out on its own Saturday at 11:00.
+never change: every issue still goes out on its own Monday at 11:00.
 
 Studio starts the draft itself (`mode=draft`, `requests_only=true`) with the
 same `RALLY_GITHUB_DISPATCH_TOKEN` as the spelling check. If that dispatch
-fails, the request waits and the Friday job drafts it. A Saturday drafted from
+fails, the request waits and the Friday job drafts it. A Monday drafted from
 Studio is never replaced by Friday's automatic draft.
 
 **No new cron-job.org jobs are needed for this.** The two jobs below (Friday
-draft, Saturday send) are still the only ones.
+draft, Monday send) are still the only ones.
 
 ### Signs of Progress
 
@@ -87,7 +89,7 @@ That fine-grained token must also cover this repository:
 - **Repository permissions:** `Actions` → **Read and write**
 
 If you skip this, nothing breaks. Studio says the check "will run just before the
-send", and the Saturday job runs it then. The only loss is that you don't see the
+send", and the Monday job runs it then. The only loss is that you don't see the
 checked version in Studio's preview beforehand.
 
 ## 3. Who can edit
@@ -156,14 +158,14 @@ this workflow.
 **Expected response:** `204 No Content`. Leave the success condition on the
 default 2xx range: a 200-only check would report every successful run as a failure.
 
-## 5. Change the existing send job to Saturday 11:00
+## 5. Change the existing send job to Monday 11:00
 
 Open your existing cron-job.org job that starts `newsletter.yml` and change:
 
 | Field | Value |
 | --- | --- |
 | Timezone | `Europe/Berlin` |
-| Days of week | Saturday |
+| Days of week | Monday |
 | Hours | 11 |
 | Minutes | 0 |
 
@@ -175,8 +177,9 @@ Set its **Body** to send the mode explicitly:
 
 (`{"ref":"main"}` with no inputs also sends, so an old body still works.)
 
-Make sure it now runs **only on Saturday**. Any other day it would send an
-unedited issue for that day.
+Make sure it now runs **only on Monday**, with the timezone set to
+`Europe/Berlin` (11:00 UTC is 12:00 in Berlin in winter). Started on any other
+day, the send refuses: it sends nothing and the run fails in GitHub Actions.
 
 ---
 
@@ -196,5 +199,5 @@ unedited issue for that day.
 To see today's passing charts without drafting anything: `python progress.py`.
 
 To re-send after a failed send (Studio shows "The send … failed"), run the
-workflow with mode `send` on the same Saturday. A send that already went out is
+workflow with mode `send` on the same Monday. A send that already went out is
 never repeated.
