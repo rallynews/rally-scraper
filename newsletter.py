@@ -566,10 +566,8 @@ def week_of_news(news, now=None, days=WEEK_DAYS):
 def issue_date_for(mode, now=None):
     """The Saturday an issue belongs to, as a date (Berlin time).
 
-    A draft is for the coming Saturday (tomorrow, on Friday). A send is always
-    for today: on a Saturday that is the drafted issue; on any other day there
-    is no draft, so a stray send still goes out unedited and can never use up
-    the coming Saturday's issue."""
+    A draft is for the coming Saturday (tomorrow, on Friday). A send is for
+    today; run_send refuses to send on any day but Saturday."""
     today = (now or datetime.datetime.now(TZ)).astimezone(TZ).date()
     if mode == "draft":
         return today + datetime.timedelta(days=(5 - today.weekday()) % 7)
@@ -1854,9 +1852,23 @@ def run_check():
     print(f"Checked version of {row['issue_date']} stored.")
 
 
+def berlin_today():
+    return datetime.datetime.now(TZ).date()
+
+
 def run_send():
     """Saturday 11:00: send the edited version if one was submitted, else the AI one."""
     require_api_key()
+    # Bright Spots goes out on Saturdays only. A send started on another day (a
+    # cron job on the wrong day) used to build and send a fresh AI issue for
+    # that day, passing over the Saturday issue and its edits. Now it sends
+    # nothing and fails, so the run shows red in GitHub Actions.
+    today = berlin_today()
+    if today.weekday() != 5:
+        print(f"Not sending: today is {today:%A %d %B} (Berlin time), and Bright Spots goes out on "
+              "Saturdays only. Check the cron-job.org send job is set to Saturday 11:00, "
+              "timezone Europe/Berlin (see BRIGHTSPOTS-CRON.md, step 5).", file=sys.stderr)
+        sys.exit(1)
     issue_date = issue_date_for("send").isoformat()
     status, body = bs_api("GET", "issue", issue_date=issue_date)
     if status != 200:

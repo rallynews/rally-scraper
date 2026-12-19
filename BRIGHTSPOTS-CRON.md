@@ -175,8 +175,9 @@ Set its **Body** to send the mode explicitly:
 
 (`{"ref":"main"}` with no inputs also sends, so an old body still works.)
 
-Make sure it now runs **only on Saturday**. Any other day it would send an
-unedited issue for that day.
+Make sure it now runs **only on Saturday**, with the timezone set to
+`Europe/Berlin` (11:00 UTC is 12:00 in Berlin in winter). Started on any other
+day, the send refuses: it sends nothing and the run fails in GitHub Actions.
 
 ---
 

@@ -263,6 +263,24 @@ class TestSendOnce(unittest.TestCase):
             return 200, {}
         return fake, calls
 
+    def setUp(self):
+        p = mock.patch.object(newsletter, "berlin_today", lambda: newsletter.datetime.date(2026, 12, 12))
+        p.start()
+        self.addCleanup(p.stop)
+
+    def test_never_sends_on_another_day(self):
+        fake, calls = self._api()
+        with mock.patch.object(newsletter, "BRIGHTSPOTS_API_KEY", "k"), \
+             mock.patch.object(newsletter, "bs_api", fake), \
+             mock.patch.object(newsletter, "berlin_today", lambda: newsletter.datetime.date(2026, 12, 14)), \
+             mock.patch.object(newsletter, "compose_issue") as compose, \
+             mock.patch.object(newsletter, "send_campaign") as send:
+            with self.assertRaises(SystemExit):
+                newsletter.run_send()
+        send.assert_not_called()
+        compose.assert_not_called()
+        self.assertEqual(calls, [])
+
     def test_skips_when_brevo_already_sent(self):
         fake, calls = self._api()
         with mock.patch.object(newsletter, "BRIGHTSPOTS_API_KEY", "k"), \
