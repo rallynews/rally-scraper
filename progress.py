@@ -607,20 +607,24 @@ def recheck(items, alternates, today=None, log=print):
         if not spec:
             return True     # a chart made in Studio
         if c["metric"] not in cache:
+            fell_back = False
             try:
                 data = spec["fetch"]()
             except Exception:
+                fell_back = True
                 try:
                     data = spec["fallback"]["fetch"]() if spec.get("fallback") else None
                 except Exception:
                     data = None
-            cache[c["metric"]] = data
-        data = cache[c["metric"]]
+            cache[c["metric"]] = (data, fell_back)
+        data, fell_back = cache[c["metric"]]
         if data is None:
             return True     # can't tell; keep it
         series = data.get(c["place_key"])
         if not series:
-            return False
+            # The stand-in source doesn't cover every place the main one does
+            # (World Bank regions): that's "can't tell", not a failed check.
+            return fell_back
         win, why = evaluate(series, spec, today)
         if not win:
             log(f"progress: {c['id']} no longer passes ({why})")

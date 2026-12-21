@@ -143,6 +143,18 @@ class RecheckTests(unittest.TestCase):
         self.assertIn("solar_prices:WLD", ids)
         self.assertEqual(len(out), 3)
 
+    def test_region_chart_kept_when_main_source_is_down(self):
+        # The stand-in source has no World Bank regions: that's "can't tell".
+        items = [cand("child_mortality", "SSF")]
+
+        def down():
+            raise RuntimeError("World Bank down")
+        specs = [{**m, "fetch": down, "fallback": {**m["fallback"], "fetch": lambda: {"WLD": []}}}
+                 if m["id"] == "child_mortality" else m for m in progress.METRICS]
+        with mock.patch.object(progress, "METRICS", specs):
+            out = progress.recheck(items, [], TODAY, log=lambda *a: None)
+        self.assertEqual([c["id"] for c in out], ["child_mortality:SSF"])
+
 
 def with_progress(draft=None):
     d = draft or _draft()
