@@ -38,6 +38,15 @@ the story*:
 - **one Crossjoy mini crossword** (5×5, or an open 4×4), built around words
   from the story, every clue checked by having a model solve it blind.
 
+Then each story gets a **hard set**, for higher-level players: a trivia question
+on a finer detail with closer wrong answers, a **6-letter Joyword**, and a
+**7×7 Crossjoy** (14 or 16 entries, still 3–5 letters each) with trickier clues.
+The content rules are the same, and a hard clue is only used once the checker
+has solved it blind. Hard games are made after every easy game of the run, so
+they only ever get the calls left over, and their failures are counted apart: a
+hard game that can't be made never costs a story its easy ones. A 6-letter word
+never goes into a crossword, and a hard grid never falls back to a smaller one.
+
 It is the last thing a scrape does (`joyscroll_games.py`, called after the
 articles are saved), and it works from the API's list of recent stories still
 missing a piece, so a story that failed in one scrape is tried again in the
@@ -62,9 +71,11 @@ link back to the source. When the page can't be read (a paywall, a consent
 wall), the question is written from the summary and opening paragraph the
 scraper already has.
 
-**Cost is capped:** at most six model calls per story and `JOYSCROLL_MAX_CALLS`
-(default 120) per run, plus a 15-minute time limit. The games' summary line in
-each scrape's log gives the calls used and what OpenRouter charged for them.
+**Cost is capped:** at most six model calls per story, seven more for its hard
+set, and `JOYSCROLL_MAX_CALLS`
+(default 120) per run, plus a 15-minute time limit. The games' summary lines in
+each scrape's log give the calls used and what OpenRouter charged for them, for
+the easy and the hard set apart, with the average per story.
 If games are failing, the scrape itself is unaffected.
 
 ### Setup (once)
@@ -80,7 +91,8 @@ If games are failing, the scrape itself is unaffected.
    Crosswords are filled from the bank, so run it before relying on them; it
    is resumable, so just run it again if it stops early.
 3. **Try it.** Actions ▸ **Joyscroll games (manual run)** with *dry run* ticked
-   prints what it would save for a few recent stories without saving anything.
+   prints what it would save for a few recent stories without saving anything —
+   the hard games in full, to read — and tries 20 7×7 fills on the live bank.
 
 Optional repository **variables** (not secrets): `TRIVIA_WRITER_MODEL`
 (default `openai/gpt-4o-mini`), `TRIVIA_CHECKER_MODEL` (default

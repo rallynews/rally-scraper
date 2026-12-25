@@ -10,3 +10,7 @@ has a model sort each word into positive / wholesome / excluded once, and the
 crossword fill (`joyscroll_crossword.py`) only ever uses the first two. It is
 also the dictionary every word a model proposes is checked against, so a made-up
 word never reaches a grid or a Joyword answer.
+
+`enable-6.txt` — every 6-letter word of the same list (15,232), copied on
+2026-12-25. Hard Joywords are checked against it. It is a separate file on
+purpose: these words are never sorted by the seed and never go into a crossword.

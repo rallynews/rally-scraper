@@ -5,6 +5,7 @@ API faked. Run with:  python -m unittest discover tests
 
 import os
 import random
+import re
 import sys
 import unittest
 
@@ -14,6 +15,7 @@ import joyscroll_crossword as cw  # noqa: E402
 import joyscroll_games as games  # noqa: E402
 
 DICT = games.load_dictionary()
+DICT6 = games.load_dictionary(games.ENABLE_6_PATH)
 
 
 class GridTests(unittest.TestCase):
@@ -59,6 +61,46 @@ class GridTests(unittest.TestCase):
         answers = [x['answer'] for x in cw.number_entries(grid)]
         self.assertIn('bloom', answers)
         self.assertEqual(cw.validate_grid(grid, set(bank) | {'bloom'}), [])
+
+    def test_hard_patterns(self):
+        self.assertEqual(len({tuple(p) for p in cw.PATTERNS_7}), 20)
+        for p in cw.PATTERNS_7:
+            self.assertEqual((len(p), {len(row) for row in p}), (7, {7}))
+            self.assertEqual(p, [row[::-1] for row in reversed(p)])
+            lengths = [n for *_, n in cw.entries(p)]
+            self.assertTrue(all(cw.MIN_ENTRY <= n <= cw.MAX_ENTRY for n in lengths), p)
+            self.assertIn(len(lengths), (14, 16))
+            # In one piece: every white square can be reached from the first.
+            white = {(r, c) for r in range(7) for c in range(7) if p[r][c] != '#'}
+            reached, todo = set(), [min(white)]
+            while todo:
+                r, c = todo.pop()
+                if (r, c) in white and (r, c) not in reached:
+                    reached.add((r, c))
+                    todo += [(r + 1, c), (r - 1, c), (r, c + 1), (r, c - 1)]
+            self.assertEqual(reached, white)
+
+    def test_hard_grid_is_7x7_or_nothing(self):
+        rng = random.Random(7)
+        # Six-letter words in the bank, or offered as story words, never get in.
+        bank = rng.sample(sorted(DICT), 5000) + rng.sample(sorted(DICT6), 2000)
+        grid = cw.build_grid(bank, ['bloom', 'garden'], rng=rng, hard=True)
+        answers = [x['answer'] for x in cw.number_entries(grid)]
+        self.assertEqual(len(grid), 7)
+        self.assertIn('bloom', answers)
+        self.assertLessEqual(max(map(len, answers)), 5)
+        self.assertEqual(cw.validate_grid(grid, set(bank) | {'bloom'}), [])
+        self.assertIsNone(cw.build_grid(bank, ['garden'], rng=rng, hard=True))
+        # A bank that fills a 4×4 but no 7×7 gives no hard grid at all.
+        small = ['cast', 'aloe', 'peas', 'ends', 'cape', 'alen', 'soad', 'tess']
+        self.assertEqual(len(cw.build_grid(small, ['cast'], rng=rng)), 4)
+        self.assertIsNone(cw.build_grid(small, ['cast'], rng=rng, hard=True))
+
+    def test_validator_limits_entry_length(self):
+        grid = ['.' * 7] + ['.######'] * 6
+        grid = [row.replace('.', 'a') for row in grid]
+        self.assertTrue(any('longer than 5' in p for p in cw.validate_grid(grid, {'aaaaaaa'})))
+        self.assertTrue(cw.validate_grid(['abcdef'] * 6, set()))
 
     def test_fill_gives_up_cleanly_when_impossible(self):
         self.assertIsNone(cw.build_grid(['cat', 'dog'], ['bloom'], rng=random.Random(1)))
@@ -251,6 +293,234 @@ class WholeStoryTest(unittest.TestCase):
                                     fetch=lambda url: ARTICLE_TEXT)
         self.assertFalse(carry_on)
         self.assertEqual(self.posted, [])
+
+
+class HardCheckTests(unittest.TestCase):
+    TRIVIA = {'question': 'Which tree went in first?', 'options': ['Apple', 'Pear', 'Plum', 'Cherry'], 'answer_index': 1,
+              'explanation': 'The pear led the way.', 'support': 'Neighbours planted the pear tree before the others.'}
+    TEXT = 'It was a fine day. Neighbours planted the pear tree before the others. Then they rested.'
+
+    def test_dictionaries_are_apart(self):
+        self.assertEqual({len(w) for w in DICT}, {3, 4, 5})
+        self.assertEqual({len(w) for w in DICT6}, {6})
+        self.assertEqual(len(DICT6), 15232)
+
+    def test_question_is_cleaned_and_shuffled_without_losing_the_answer(self):
+        spots = set()
+        for seed in range(12):
+            t, _, why = games.clean_hard_trivia(self.TRIVIA, self.TEXT, random.Random(seed))
+            self.assertEqual(why, '')
+            self.assertEqual(t['options'][t['answer_index']], 'Pear')
+            spots.add(t['answer_index'])
+        self.assertGreater(len(spots), 1)
+        for change, stage in (({'question': 'Which tree went in today?'}, 'writer'),
+                              ({'options': ['Apple', 'Pear', 'Plum', 'All of them']}, 'writer'),
+                              ({'support': 'A sentence the article never had in it.'}, 'quote'),
+                              ({'options': ['Apple', 'Pear']}, 'writer')):
+            t, got, why = games.clean_hard_trivia({**self.TRIVIA, **change}, self.TEXT, random.Random(1))
+            self.assertIsNone(t)
+            self.assertEqual(got, stage, why)
+
+    def test_exactly_one_stated_answer(self):
+        good = {'right': [1], 'stated': True, 'problems': [], 'reason': 'ok'}
+        judge = lambda **v: games.judge_hard_trivia(self.TRIVIA, {**good, **v})
+        self.assertEqual(judge(), '')
+        for bad in ({'right': [1, 2]}, {'right': []}, {'right': [0]}, {'right': ['x']}, {'stated': False}, {'stated': None},
+                    {'problems': ['negative']}, {'problems': None}):
+            self.assertTrue(judge(**bad), bad)
+        self.assertTrue(games.judge_hard_trivia(self.TRIVIA, None))
+        # A verdict left at the top level still counts; a missing one doesn't.
+        self.assertEqual(games.hard_trivia_verdict(good), good)
+        self.assertIsNone(games.hard_trivia_verdict({'words': {}}))
+        self.assertIsNone(games.hard_trivia_verdict(None))
+
+    def test_pick_joyword_by_length(self):
+        cands = [{'word': 'bloom'}, {'word': 'gardens'}, {'word': 'garden'}]
+        tiers = {'bloom': 'positive', 'garden': 'wholesome'}
+        self.assertEqual(games.pick_joyword(cands, {}, tiers, DICT6, 6)[0]['word'], 'garden')
+        self.assertEqual(games.pick_joyword(cands, {}, tiers, DICT)[0]['word'], 'bloom')
+
+    def test_word_ideas_come_from_the_story_and_are_free(self):
+        known = {'spring': {'tier': 'positive', 'status': 'live', 'article_id': 4},
+                 'summer': {'tier': 'positive', 'status': 'live', 'article_id': None},
+                 'murder': {'tier': 'excluded', 'status': 'hidden', 'article_id': None}}
+        text = "The garden grew in spring and summer. A garden, not murder; Monica's garden-party zzzzzz."
+        self.assertEqual(games.story_six_letter_words(text, DICT6, known), ['garden', 'summer'])
+
+    def test_nothing_unsolved_is_used(self):
+        """bloom is solved first time; petal by its rewrite; plant by its
+        definition; stone by nothing at all."""
+        calls = []
+
+        def fake(model, prompt, budget, *_, **__):
+            calls.append(model)
+            if 'nobody could solve' in prompt:
+                return {'clues': {'petal': ['Still baffling', 'solvable two'], 'plant': 'Baffling too'}}
+            lines = re.findall(r'^(\d+)\. (.*) \((\d+) letters\)$', prompt, re.M)
+            answers = {'solvable one': 'bloom', 'solvable two': 'petal', 'Factory': 'plant'}
+            return {'answers': {n: answers.get(c, 'wrong') for n, c, _ in lines}}
+        original, games.call_json = games.call_json, fake
+        try:
+            defs = {'plant': 'Factory.', 'stone': 'A rock'}
+            clues, left = games.solved_clues(['bloom', 'petal', 'plant', 'stone'],
+                                             {'bloom': 'solvable one', 'petal': 'Baffling', 'plant': 'Plant pot'},
+                                             defs, games.Budget(20, 600))
+        finally:
+            games.call_json = original
+        self.assertEqual(clues, {'bloom': 'solvable one', 'petal': 'solvable two', 'plant': 'Factory'})
+        self.assertEqual(left, ['stone'])
+        self.assertEqual(len(calls), 3)
+
+
+class HardStoryTest(WholeStoryTest):
+    """The hard set, from the API's list to what is posted back."""
+
+    # The easy set's own tests run once, above.
+    test_one_story_gets_all_three = test_unreadable_story_is_rejected_at_fetch = None
+    test_a_model_outage_stops_the_run_without_rejecting_the_story = None
+
+    def setUp(self):
+        super().setUp()
+        self.prompts = []
+        easy_call = games.call_json
+
+        def fake(model, prompt, budget, max_tokens=900, timeout=45):
+            self.prompts.append(prompt)
+            if 'You make the HARD games' in prompt:
+                budget.spend()
+                return {
+                    'trivia': {'question': 'What stood where the trees now grow?',
+                               'options': ['A car park', 'A bus depot', 'A petrol station', 'A bike shed'], 'answer_index': 0,
+                               'explanation': 'Cars once idled there.',
+                               'support': 'Neighbours planted forty fruit trees where cars used to idle.'},
+                    'joyword': [{'word': 'gardens', 'definition': 'x'}, {'word': 'grower', 'definition': 'One who tends plants.',
+                                                                         'theme': 'nature'}],
+                    'story_words': [{'word': 'bloom', 'definition': 'To flower.', 'clue': 'Prime of youth, ' + shift('bloom')},
+                                    {'word': 'garden', 'clue': 'too long'}]}
+            if 'You check hard games' in prompt:
+                budget.spend()
+                return self.checker(prompt)
+            if 'for a hard crossword' in prompt:
+                budget.spend()
+                return {'clues': {w: f'Clue for {shift(w)}' for w in re.findall(r'^- ([a-z]+) \(', prompt, re.M)}}
+            return easy_call(model, prompt, budget, max_tokens, timeout)
+
+        games.call_json = fake
+        self.checker = self.agree
+        self._question, games.easy_question = games.easy_question, lambda a: a.get('easy_question') or ''
+
+    def tearDown(self):
+        games.easy_question = self._question
+        super().tearDown()
+
+    def agree(self, prompt):
+        words = re.search(r'^Words: (.*)$', prompt, re.M)
+        right = re.search(r'^(\d): A car park$', prompt, re.M)
+        return {'trivia': {'right': [int(right[1])], 'stated': True, 'problems': [], 'reason': ''} if right else None,
+                'words': {w: 'positive' for w in words[1].split(', ')} if words else {}}
+
+    def make(self, needs=('trivia', 'word', 'crossword'), budget=None):
+        article = {'id': 1, 'url': 'https://ex.com/orchard', 'title': 'Town plants orchard', 'source': 'Src',
+                   'easy_question': 'What did the town plant?', 'needs': {f'hard_{k}': True for k in needs}}
+        self.ctx = {'dictionary': DICT, 'hard_dictionary': DICT6, 'known': self.known, 'recent': set()}
+        self.budget = budget or games.Budget(20, 600)
+        return games.make_hard_games(article, self.ctx, self.budget, random.Random(5), fetch=lambda url: ARTICLE_TEXT)
+
+    def sent(self, endpoint, action):
+        return [p for e, p in self.posted if (e, p['action']) == (endpoint, action)]
+
+    def test_hard_set(self):
+        self.assertTrue(self.make())
+        self.assertEqual(self.sent('trivia.php', 'reject'), [])
+        trivia, = self.sent('trivia.php', 'add')
+        self.assertEqual((trivia['difficulty'], trivia['options'][trivia['answer_index']]), ('hard', 'A car park'))
+        self.assertIn('What did the town plant?', self.prompts[0])
+        words = {w['word']: w for w in self.sent('words.php', 'add')[0]['words']}
+        self.assertEqual([w for w in words if words[w].get('article_url')], ['grower'])
+        self.assertNotIn('garden', words)  # offered for the grid, but too long for it
+        grid, = self.sent('crosswords.php', 'add')
+        self.assertEqual((grid['difficulty'], grid['size'], len(grid['grid'])), ('hard', 7, 7))
+        bank = {w for w, k in self.known.items() if k['status'] == 'live'}
+        self.assertEqual(cw.validate_grid(grid['grid'], bank), [])
+        self.assertEqual(len(grid['clues']), len(cw.number_entries(grid['grid'])))
+        self.assertEqual(sum('article_url' in c for c in grid['clues']), 1)
+        self.assertLessEqual(self.budget.calls, games.HARD_CALLS)
+        self.assertNotIn('children now climb', str(self.posted))
+
+    def test_only_what_is_missing(self):
+        self.make(needs=('word',))
+        self.assertEqual({(e, p['action']) for e, p in self.posted}, {('words.php', 'add')})
+        self.assertNotIn('"trivia"', self.prompts[0])
+
+    def test_missing_verdict_is_asked_for_again(self):
+        answers = [lambda p: {'words': self.agree(p)['words']}, self.agree]
+        self.checker = lambda p: answers.pop(0)(p)
+        self.make()
+        self.assertEqual(len(self.sent('trivia.php', 'add')), 1)
+        self.assertEqual(len(self.sent('crosswords.php', 'add')), 1)
+        self.assertLessEqual(self.budget.calls, games.HARD_CALLS)
+
+    def test_two_failures_are_one_hard_reject(self):
+        self.checker = lambda p: {**self.agree(p), 'words': {}, 'trivia': {'right': [0, 1, 2], 'stated': True, 'problems': []}}
+        self.known = {}
+        self.make()
+        reject, = self.sent('trivia.php', 'reject')
+        self.assertEqual((reject['difficulty'], reject['stage']), ('hard', 'checker'))
+        self.assertIn('word:', reject['reason'])
+        self.assertIn('crossword:', reject['reason'])
+
+    def test_running_out_records_nothing(self):
+        self.assertFalse(self.make(budget=games.Budget(games.HARD_CALLS - 1, 600)))
+        self.assertFalse(self.make(budget=games.Budget(50, -1)))
+        budget = games.Budget(50, 600)
+        self.checker = lambda p: setattr(budget, 'deadline', 0) or {}
+        self.assertFalse(self.make(budget=budget))
+        self.assertEqual(self.posted, [])
+
+    def run_with(self, articles, max_calls=200):
+        fake_api, order = games.api, []
+
+        def listing(url, key, payload, dry_run=False):
+            if payload['action'] == 'pending':
+                self.pending = payload
+                return {'articles': articles}
+            if payload['action'] == 'known':
+                return {'words': [{'word': w, **k} for w, k in self.known.items()]}
+            order.append((payload.get('difficulty', 'easy'), payload['action'], payload.get('article_url')))
+            return fake_api(url, key, payload, dry_run)
+        saved = {k: getattr(games, k) for k in ('OPENROUTER_API_KEY', 'NEWS_API_URL', 'WORDS_API_KEY', 'TRIVIA_API_KEY',
+                                                'fetch_article_text', 'MAX_CALLS_PER_RUN', 'Budget')}
+        self.fetched = []
+        try:
+            for k in ('OPENROUTER_API_KEY', 'NEWS_API_URL', 'WORDS_API_KEY', 'TRIVIA_API_KEY'):
+                setattr(games, k, 'x')
+            games.api = listing
+            games.fetch_article_text = lambda url: self.fetched.append(url) or ARTICLE_TEXT
+            games.Budget = lambda: saved['Budget'](max_calls, 600)
+            return games.run(), order
+        finally:
+            games.api = fake_api
+            for k, v in saved.items():
+                setattr(games, k, v)
+
+    def test_run_makes_every_easy_game_first(self):
+        needs = {'trivia': True, 'word': False, 'crossword': False, 'hard_trivia': True, 'hard_word': False, 'hard_crossword': False}
+        articles = [{'id': i, 'url': f'https://ex.com/{i}', 'title': f'T{i}', 'needs': dict(needs)} for i in (1, 2)]
+        out, order = self.run_with(articles)
+        self.assertIs(self.pending['hard'], True)
+        self.assertEqual([d for d, a, _ in order], ['easy', 'easy', 'hard', 'hard'])
+        self.assertEqual(sorted(self.fetched), ['https://ex.com/1', 'https://ex.com/2'])  # once each
+        self.assertEqual((out['stories'], out['hard_stories']), (2, 2))
+        # With room for the easy games alone, that is all it makes.
+        for a in articles:
+            a.pop('easy_question', None)
+        out, order = self.run_with(articles, max_calls=8)
+        self.assertEqual([d for d, *_ in order], ['easy', 'easy'])
+
+    def test_an_api_without_hard_games_gets_none(self):
+        out, order = self.run_with([{'id': 1, 'url': 'https://ex.com/1', 'title': 'T',
+                                     'needs': {'trivia': True, 'word': False, 'crossword': False}}])
+        self.assertEqual((out['hard_stories'], {d for d, *_ in order}), (0, {'easy'}))
 
 
 if __name__ == '__main__':
