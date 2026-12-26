@@ -100,6 +100,9 @@ THEMES = ['nature', 'food', 'feelings', 'people', 'places', 'home', 'animals', '
 ENABLE_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'words', 'enable-3-5.txt')
 # The hard Joywords' list. Kept apart: these never go into a crossword.
 ENABLE_6_PATH = os.path.join(os.path.dirname(ENABLE_PATH), 'enable-6.txt')
+# What hard grids are built from: common words first, then familiar ones.
+COMMON_PATH = os.path.join(os.path.dirname(ENABLE_PATH), 'common-3-5.txt')
+FAMILIAR_PATH = os.path.join(os.path.dirname(ENABLE_PATH), 'familiar-3-5.txt')
 
 
 def load_dictionary(path=ENABLE_PATH):
@@ -720,10 +723,10 @@ def make_games(article, ctx, budget, rng, dry_run=False, fetch=fetch_article_tex
 
 HARD_LENGTH = 6
 # The most calls one story's hard set usually makes: writer, checker (asked again
-# when it gives no verdict on the trivia), headline test, clues, solver, rewrite,
-# solver. A grid with a word nobody can solve is refilled without it, up to
+# when it gives no verdict on the trivia), headline test, a second question's
+# check and headline test, clues, solver, rewrite, solver. A grid with a word nobody can solve is refilled without it, up to
 # HARD_GRIDS grids in all and four more calls each time.
-HARD_CALLS = 8
+HARD_CALLS = 10
 HARD_GRIDS = 3
 
 TIME_RELATIVE = re.compile(r'\b(this (?:year|month|week|season|christmas|easter|holiday|spring|summer|autumn|fall|winter)|last (?:year|month|week)|next (?:year|month|week)|'
@@ -747,6 +750,18 @@ facing figure former having inside itself latest likely listed longer mainly mak
 number obtain office others partly people period person placed policy rather reason recent remain report result second
 seemed should showed simply single system taking though toward trying unless update useful using versus wanted within
 """.split())
+
+
+# In the bank, but not for a hard grid in a good-news app for all ages.
+NOT_IN_GRIDS = set('ale ales bar bars beer beers bong booze bra bras drunk gin gins keg kegs lager pub pubs rum rums tipsy vodka wine '
+                   'wines'.split())
+
+
+def hard_pools(live_words):
+    """The live words a hard grid may use, best pool first: common words, then
+    familiar ones. A rarer word nobody could solve would only sink the grid."""
+    allowed = set(live_words) - NOT_IN_GRIDS
+    return [allowed & load_dictionary(COMMON_PATH), allowed & load_dictionary(FAMILIAR_PATH)]
 
 
 def inflected(word):
@@ -828,6 +843,7 @@ def hard_writer_prompt(article, text, needs, easy_question='', word_ideas=()):
 - HARD: ask about a finer detail from deep in the article (a number, a place, a method, who did what, what came first). The headline is shown with the question, so nothing in the headline may be the answer, and no one should be able to work the answer out from it.{f'''
 - Players may already have had this easier question, so ask about something else: "{easy_question}"''' if easy_question else ''}
 - Exactly one option is right, and the article says so outright. The three wrong options are close: the same kind of thing, the same length and tone, each one tempting, each one clearly wrong. No wrong option may overlap with the right one or be partly true: if the answer is "Christmas gifts", then "toys" is not a wrong option. Never "all of them" or "none of them".
+- At most one of the three questions may have a number for its answer; ask who, where, what or how instead. Ask about what happened, never about the article itself ("mentioned", "according to the story").
 - Not answerable from general knowledge. No tricks of wording.
 - Written fresh in plain words. Never copy a sentence of the article into the question, options or explanation.
 - No time-relative words (this year, this Christmas, currently, recently, today). No fear, blame or negative framing.
@@ -963,6 +979,11 @@ def clean_hard_trivia(raw, text, rng, title=''):
     trivia, why = clean_trivia(raw)
     if not trivia:
         return None, 'writer', why
+    if not trivia['question'].endswith('?'):
+        return None, 'writer', 'not a question'
+    if re.search(r'\b(mentioned|named|listed|described|quoted|(this|the) (article|story|report|text|piece))\b',
+                 trivia['question'], re.I):
+        return None, 'writer', 'asks about the article, not the news'
     if TIME_RELATIVE.search(' '.join([trivia['question'], trivia['explanation'], *trivia['options']])):
         return None, 'writer', 'time-relative wording'
     if any(re.match(r'(all|none|both|neither|any) of (them|these|the above)\b', o, re.I) for o in trivia['options']):
@@ -1102,15 +1123,20 @@ def make_hard_games(article, ctx, budget, rng, dry_run=False, fetch=fetch_articl
         failed.append(('writer', 'writer gave no usable reply', WRITER_MODEL))
         return finish()
 
-    trivia = None
+    trivia, spare = None, []
     if needs['trivia']:
-        # The first of the writer's questions that holds up.
+        # The writer's questions that hold up, any with a number for its answer last:
+        # guessing among four numbers is the dullest kind.
         drafts = draft.get('trivia')
         stage, why = 'writer', 'no trivia in the reply'
         for raw in drafts if isinstance(drafts, list) else [drafts]:
-            trivia, stage, why = clean_hard_trivia(raw, text, rng, article.get('title', ''))
-            if trivia:
-                break
+            good, bad_stage, bad = clean_hard_trivia(raw, text, rng, article.get('title', ''))
+            if good:
+                spare.append(good)
+            else:
+                stage, why = bad_stage, bad
+        spare.sort(key=lambda t: bool(re.search(r'\d', t['options'][t['answer_index']])))
+        trivia = spare.pop(0) if spare else None
         if not trivia:
             result('trivia', why, stage, WRITER_MODEL)
 
@@ -1137,11 +1163,22 @@ def make_hard_games(article, ctx, budget, rng, dry_run=False, fetch=fetch_articl
 
     # ── Trivia ──
     if trivia:
-        problem = judge_hard_trivia(trivia, hard_trivia_verdict(reply))
-        if not problem and too_easy(trivia, article.get('title', ''), budget):
-            problem = 'the headline alone gives the answer'
-        if outage(budget):
-            return False
+        verdict = hard_trivia_verdict(reply)
+        while True:
+            problem = judge_hard_trivia(trivia, verdict)
+            if not problem and too_easy(trivia, article.get('title', ''), budget):
+                problem = 'the headline alone gives the answer'
+            if outage(budget):
+                return False
+            if not problem or not spare:
+                break
+            # One more of the writer's questions, then leave it.
+            print(f"      hard trivia turned down: {trivia['question']} — {problem[:120]}")
+            trivia, spare = spare[0], []
+            verdict = hard_trivia_verdict(call_json(CHECKER_MODEL, hard_checker_prompt(article, text, trivia, []),
+                                                    budget, 1000))
+            if outage(budget):
+                return False
         if problem:
             print(f"      hard trivia turned down: {trivia['question']} ({trivia['options'][trivia['answer_index']]})")
             result('trivia', problem, 'checker', CHECKER_MODEL)
@@ -1199,13 +1236,15 @@ def make_hard_games(article, ctx, budget, rng, dry_run=False, fetch=fetch_articl
         # Words that defeated every clue, for this run: they'd defeat players too.
         hopeless = ctx.setdefault('hard_unsolved', set())
         for c in story_words:
-            if live(c['word']):
+            if live(c['word']) and c['word'] not in NOT_IN_GRIDS:
                 clue = str(c.get('clue') or '').strip()
                 story_clues.setdefault(c['word'], clue if clue_ok(clue, c['word']) else '')
+        pools = hard_pools(w for w in known if live(w))
         for attempt in range(HARD_GRIDS):
             seeds = [w for w in story_clues if w not in hopeless]
-            grid = crossword.build_grid([w for w in known if live(w) and w not in hopeless], seeds,
-                                        set(solved) or ctx['recent'], rng, hard=True) if seeds else None
+            grid = None
+            for pool in pools if seeds else []:
+                grid = grid or crossword.build_grid(pool - hopeless, seeds, set(solved) or ctx['recent'], rng, hard=True)
             if not grid:
                 result('Crossjoy', 'no story word could be built into a 7×7 grid' if story_clues
                        else 'no usable story words', 'crossword')
@@ -1257,10 +1296,12 @@ def fill_check(known, recent, rng, tries=20):
     if len(bank) < 5:
         return 0, 0
     start, filled = time.time(), 0
+    pools = hard_pools(bank)
     for _ in range(tries):
-        filled += bool(crossword.build_grid(bank, rng.sample(bank, 5), recent, rng, hard=True))
-    print(f"  7×7 fill check on the live bank ({len(bank)} words): {filled} of {tries} filled, "
-          f"{(time.time() - start) / tries:.2f}s each")
+        seeds = rng.sample(bank, 5)
+        filled += any(crossword.build_grid(pool, seeds, recent, rng, hard=True) for pool in pools)
+    print(f"  7×7 fill check on the live bank ({len(bank)} words, {len(pools[0])} of them common and "
+          f"{len(pools[1])} familiar): {filled} of {tries} filled, {(time.time() - start) / tries:.2f}s each")
     plain = sum(clue_ok(str(known[w].get('definition') or '').strip().rstrip('.'), w) for w in bank)
     print(f"  {plain} of them have a definition that can stand as a clue, for the plain crossword a story "
           f"gets when nothing else works")

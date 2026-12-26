@@ -349,6 +349,25 @@ class HardGridSizeTest(unittest.TestCase):
         self.assertGreater(len(shapes), 2)  # and they still vary
 
 
+class HardWordsTest(unittest.TestCase):
+    def test_hard_grids_use_common_words(self):
+        common, familiar = games.hard_pools(DICT)
+        self.assertTrue(common < familiar < DICT)
+        for word in ('gowan', 'maars', 'olios', 'javas', 'beer', 'bra'):
+            self.assertIn(word, DICT)
+            self.assertNotIn(word, familiar)
+        self.assertIn('tree', common)
+        self.assertEqual(games.hard_pools([]), [set(), set()])
+
+    def test_questions_are_about_the_news(self):
+        ok = {'question': 'Which tree went in first?', 'options': ['Apple', 'Pear', 'Plum', 'Cherry'], 'answer_index': 1,
+              'explanation': 'It led the way.', 'support': 'Neighbours planted the pear tree before the others.'}
+        clean = lambda q: games.clean_hard_trivia({**ok, 'question': q}, HardCheckTests.TEXT, random.Random(1))
+        self.assertTrue(clean(ok['question'])[0])
+        for q in ('How many trees were mentioned?', 'Which tree does the article name first?', 'Neighbours plant a tree'):
+            self.assertIsNone(clean(q)[0], q)
+
+
 class HardCheckTests(unittest.TestCase):
     TRIVIA = {'question': 'Which tree went in first?', 'options': ['Apple', 'Pear', 'Plum', 'Cherry'], 'answer_index': 1,
               'explanation': 'The pear led the way.', 'support': 'Neighbours planted the pear tree before the others.'}
@@ -551,6 +570,18 @@ class HardStoryTest(WholeStoryTest):
                               'answer_index': 0, 'explanation': 'x', 'support': 'not in the article at all, sorry'}]
         self.make(needs=('trivia',))
         self.assertEqual(self.sent('trivia.php', 'add')[0]['question'], 'What stood where the trees now grow?')
+
+    def test_another_question_is_tried_when_the_checker_says_no(self):
+        self.extra_trivia = [{'question': 'Who shared the fruit?', 'options': ['Neighbours', 'Teachers', 'Bakers', 'Farmers'],
+                              'answer_index': 0, 'explanation': 'Together.',
+                              'support': 'Neighbours planted forty fruit trees where cars used to idle.'}]
+        agree = self.agree
+        self.checker = lambda p: agree(p) if 'A car park' in p else {
+            'words': {}, 'trivia': {'options': ['right'] * 4, 'stated': True, 'problems': []}}
+        self.make(needs=('trivia',))
+        self.assertEqual(self.sent('trivia.php', 'add')[0]['question'], 'What stood where the trees now grow?')
+        self.assertEqual(self.sent('trivia.php', 'reject'), [])
+        self.assertLessEqual(self.budget.calls, games.HARD_CALLS)
 
     def test_a_summary_is_too_short_for_hard_trivia(self):
         article = {'id': 1, 'url': 'https://ex.com/o', 'title': 'Town plants orchard', 'summary': ARTICLE_TEXT[:400],

@@ -41,7 +41,8 @@ the story*:
 Then each story gets a **hard set**, for higher-level players: a trivia question
 on a finer detail, a **6-letter Joyword** and a **7×7 Crossjoy** (14 or 16
 entries, still 3–5 letters each). The crossword is hard because it is big, so it
-takes the fullest layout it can and its clues stay clear. A word nobody can clue
+takes the fullest layout it can, uses only common or familiar words
+(`words/README.md`), and its clues stay clear. A word nobody can clue
 is swapped out and the grid refilled, up to three grids. A trivia question is
 turned down when the headline gives its answer or another option is arguable,
 and a story with only a summary to go on gets none. The Joyword prefers words
@@ -88,8 +89,8 @@ link back to the source. When the page can't be read (a paywall, a consent
 wall), the question is written from the summary and opening paragraph the
 scraper already has.
 
-**Cost is capped:** at most six model calls per story, eight more for each
-try at its hard set (sixteen if its crossword has to be refilled twice), and `JOYSCROLL_MAX_CALLS`
+**Cost is capped:** at most six model calls per story, ten more for each
+try at its hard set (eighteen if its crossword has to be refilled twice), and `JOYSCROLL_MAX_CALLS`
 (default 120) per run, plus a 15-minute time limit. The games' summary lines in
 each scrape's log give the calls used and what OpenRouter charged for them, for
 the easy and the hard set apart, with the average per story.
