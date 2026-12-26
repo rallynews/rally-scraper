@@ -38,6 +38,33 @@ the story*:
 - **one Crossjoy mini crossword** (5×5, or an open 4×4), built around words
   from the story, every clue checked by having a model solve it blind.
 
+Then each story gets a **hard set**, for higher-level players: a trivia question
+on a finer detail, a **6-letter Joyword** and a **7×7 Crossjoy** (14 or 16
+entries, still 3–5 letters each). The crossword is hard because it is big, so it
+takes the fullest layout it can, uses only common or familiar words
+(`words/README.md`), and its clues stay clear. A word nobody can clue
+is swapped out and the grid refilled, up to three grids. A trivia question is
+turned down when the headline gives its answer or another option is arguable,
+and a story with only a summary to go on gets none. The Joyword prefers words
+with some character over plain ones.
+The content rules are the same, and a hard clue is only used once the checker
+has solved it blind. Hard games are made after every easy game of the run, so
+they only ever get the calls left over, and their failures are counted apart: a
+hard game that can't be made never costs a story its easy ones. A 6-letter word
+never goes into a crossword, and a hard grid never falls back to a smaller one.
+
+**Two minimums** (Sam, 2026-12-26), for stories the player can read:
+
+- *Every story gets at least one game.* If everything else fails, it gets a
+  Crossjoy around one of its own words with the bank's definitions as clues,
+  which needs no model (`rescue_crossword`).
+- *At least one story in four gets a hard game* (`HARD_AT_LEAST_ONE_IN`), counted
+  over each run's new stories. Every story is tried once; if too few succeed,
+  the failed ones get up to two more tries in the same run. The checks are never
+  loosened to reach it.
+
+Each run's log says whether both were met, and names any story left without.
+
 It is the last thing a scrape does (`joyscroll_games.py`, called after the
 articles are saved), and it works from the API's list of recent stories still
 missing a piece, so a story that failed in one scrape is tried again in the
@@ -62,9 +89,11 @@ link back to the source. When the page can't be read (a paywall, a consent
 wall), the question is written from the summary and opening paragraph the
 scraper already has.
 
-**Cost is capped:** at most six model calls per story and `JOYSCROLL_MAX_CALLS`
-(default 120) per run, plus a 15-minute time limit. The games' summary line in
-each scrape's log gives the calls used and what OpenRouter charged for them.
+**Cost is capped:** at most six model calls per story, ten more for each
+try at its hard set (eighteen if its crossword has to be refilled twice), and `JOYSCROLL_MAX_CALLS`
+(default 120) per run, plus a 15-minute time limit. The games' summary lines in
+each scrape's log give the calls used and what OpenRouter charged for them, for
+the easy and the hard set apart, with the average per story.
 If games are failing, the scrape itself is unaffected.
 
 ### Setup (once)
@@ -80,7 +109,8 @@ If games are failing, the scrape itself is unaffected.
    Crosswords are filled from the bank, so run it before relying on them; it
    is resumable, so just run it again if it stops early.
 3. **Try it.** Actions ▸ **Joyscroll games (manual run)** with *dry run* ticked
-   prints what it would save for a few recent stories without saving anything.
+   prints what it would save for a few recent stories without saving anything —
+   the hard games in full, to read — and tries 20 7×7 fills on the live bank.
 
 Optional repository **variables** (not secrets): `TRIVIA_WRITER_MODEL`
 (default `openai/gpt-4o-mini`), `TRIVIA_CHECKER_MODEL` (default
