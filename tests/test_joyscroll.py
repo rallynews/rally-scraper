@@ -55,7 +55,7 @@ class GridTests(unittest.TestCase):
 
     def test_fill_builds_a_valid_grid_around_the_story_word(self):
         rng = random.Random(7)
-        bank = [w for w in DICT if rng.random() < 0.5]
+        bank = [w for w in sorted(DICT) if rng.random() < 0.5]
         grid = cw.build_grid(bank, ['bloom'], rng=rng)
         self.assertIsNotNone(grid)
         answers = [x['answer'] for x in cw.number_entries(grid)]
@@ -193,7 +193,7 @@ class WholeStoryTest(unittest.TestCase):
         games.WORDS_API_URL, games.CROSSWORDS_API_URL, games.TRIVIA_API_URL = (
             'https://api.test/words.php', 'https://api.test/crosswords.php', 'https://api.test/trivia.php')
         rng = random.Random(3)
-        bank = [w for w in DICT if rng.random() < 0.5]
+        bank = [w for w in sorted(DICT) if rng.random() < 0.5]
         self.known = {w: {'tier': 'wholesome', 'status': 'live', 'article_id': None, 'created_at': None,
                           'definition': f'meaning of {shift(w)}'} for w in bank}
         for w in ('bloom', 'tree', 'gloom'):
@@ -274,6 +274,49 @@ class WholeStoryTest(unittest.TestCase):
         ctx = {'dictionary': DICT, 'known': self.known, 'recent': set()}
         games.make_games(article, ctx, games.Budget(20, 600), random.Random(1), fetch=lambda url: '')
         self.assertEqual([(e, p['action'], p['stage']) for e, p in self.posted], [('trivia.php', 'reject', 'fetch')])
+
+    def test_a_story_is_never_left_without_a_game(self):
+        """Whatever fails — the page, the writer, or every game it wrote — the
+        story still gets a crossword around one of its own words."""
+        good = games.call_json
+        no_writer = lambda model, prompt, *a, **k: None
+        hopeless = lambda model, prompt, *a, **k: {} if 'You make games' not in prompt else {
+            'story_words': [{'word': 'tree', 'clue': 'x'}]}
+        # Words no definition can stand in for make the ordinary grid fail.
+        for w in sorted(self.known)[::2]:
+            self.known[w] = {**self.known[w], 'definition': None}
+        for w in ('tree', 'plant', 'share', 'apple'):
+            self.known[w] = {'tier': 'wholesome', 'status': 'live', 'article_id': None, 'definition': 'Something good'}
+        usable = {w for w, k in self.known.items() if k['definition']}
+        for name, call, text in (('page', good, ''), ('writer', no_writer, ARTICLE_TEXT), ('all', hopeless, ARTICLE_TEXT)):
+            with self.subTest(name):
+                self.posted.clear()
+                games.call_json = call
+                article = {'id': 4, 'url': 'https://ex.com/orchard', 'title': 'Neighbours Plant and Share Apple Orchard', 'source': 'Src',
+                           'needs': {'trivia': True, 'word': True, 'crossword': True}}
+                games.make_games(article, {'dictionary': DICT, 'known': self.known, 'recent': set()},
+                                 games.Budget(20, 600), random.Random(5), fetch=lambda url: text)
+                post, = [p for e, p in self.posted if (e, p['action']) == ('crosswords.php', 'add')]
+                self.assertEqual(cw.validate_grid(post['grid'], usable), [])
+                self.assertTrue(any('article_url' in c for c in post['clues']))
+                self.assertTrue(all(c['clue'] for c in post['clues']))
+                self.assertTrue(article['has_game'])
+
+    def test_a_story_with_a_game_gets_no_plain_crossword(self):
+        games.call_json = lambda *a, **k: None
+        article = {'id': 5, 'url': 'https://ex.com/orchard', 'title': 'One Tree Grows a Town',
+                   'needs': {'trivia': False, 'word': True, 'crossword': True}}
+        games.make_games(article, {'dictionary': DICT, 'known': self.known, 'recent': set()},
+                         games.Budget(20, 600), random.Random(5), fetch=lambda url: ARTICLE_TEXT)
+        self.assertEqual([p['action'] for _, p in self.posted], ['reject'])
+
+    def test_rescue_avoids_plain_words_and_names(self):
+        for w in ('about', 'grace', 'tree', 'apple'):
+            self.known[w] = {'tier': 'wholesome', 'status': 'live', 'article_id': None, 'definition': 'Something'}
+        article = {'title': 'Grace: about one apple'}
+        *_, mine = games.rescue_crossword(article, 'She said Grace grew an apple. It was about time.', self.known, set(),
+                                          random.Random(2))
+        self.assertEqual(mine, {'apple'})
 
     def test_a_model_outage_stops_the_run_without_rejecting_the_story(self):
         writer = games.call_json
@@ -377,6 +420,8 @@ class HardStoryTest(WholeStoryTest):
 
     # The easy set's own tests run once, above.
     test_one_story_gets_all_three = test_unreadable_story_is_rejected_at_fetch = None
+    test_a_story_is_never_left_without_a_game = test_a_story_with_a_game_gets_no_plain_crossword = None
+    test_rescue_avoids_plain_words_and_names = None
     test_a_model_outage_stops_the_run_without_rejecting_the_story = None
 
     def setUp(self):
@@ -516,6 +561,69 @@ class HardStoryTest(WholeStoryTest):
             a.pop('easy_question', None)
         out, order = self.run_with(articles, max_calls=8)
         self.assertEqual([d for d, *_ in order], ['easy', 'easy'])
+
+    def hard_stories(self, n):
+        needs = {k: k.startswith('hard_') for k in ('trivia', 'word', 'crossword', 'hard_trivia', 'hard_word', 'hard_crossword')}
+        return [{'id': i, 'url': f'https://ex.com/{i}', 'title': f'T{i}', 'needs': dict(needs)} for i in range(1, n + 1)]
+
+    def failing(self, times):
+        """A checker that passes nothing the first `times` it is asked."""
+        self.known.clear()  # no bank, so no crossword either
+        left = [times]
+
+        def checker(prompt):
+            left[0] -= 1
+            if left[0] >= 0:
+                return {'trivia': {'right': [], 'stated': True, 'problems': []}, 'words': {}}
+            return self.agree(prompt)
+        self.checker = checker
+
+    def test_one_story_in_four_gets_a_hard_game(self):
+        for stories, first_round_fails, want in ((8, 8, 2), (5, 5, 2), (1, 1, 1), (8, 10, 2)):
+            with self.subTest(stories=stories, fails=first_round_fails):
+                self.failing(first_round_fails)
+                self.posted.clear()
+                self.run_with(self.hard_stories(stories))
+                made = {p['article_url'] for p in self.sent('trivia.php', 'add')}
+                self.assertEqual(len(made), want)
+                # Further tries in the same run are not counted against a story.
+                rejects = [p['article_url'] for p in self.sent('trivia.php', 'reject')]
+                self.assertEqual(len(rejects), len(set(rejects)))
+
+    def test_no_more_tries_than_needed(self):
+        self.run_with(self.hard_stories(4))
+        self.assertEqual(sum('You make the HARD games' in p for p in self.prompts), 4)
+        self.failing(10 ** 6)
+        self.prompts.clear()
+        self.run_with(self.hard_stories(2))
+        self.assertEqual(sum('You make the HARD games' in p for p in self.prompts), 2 * games.HARD_TRIES)
+
+    def test_another_try_keeps_solved_clues_and_drops_hopeless_words(self):
+        call, stuck = games.call_json, []
+
+        def solver(model, prompt, *a, **k):
+            reply = call(model, prompt, *a, **k)
+            if 'Solve these crossword clues' in prompt:
+                if not stuck:
+                    stuck.append(next(w for w in reply['answers'] if w != 'bloom'))
+                reply['answers'] = ['no' if w == stuck[0] else w for w in reply['answers']]
+            return reply
+        games.call_json = solver
+        article, = self.hard_stories(1)
+        ctx = {'dictionary': DICT, 'hard_dictionary': DICT6, 'known': self.known, 'recent': set()}
+        make = lambda again: games.make_hard_games(article, ctx, games.Budget(50, 600), random.Random(5),
+                                                   fetch=lambda url: ARTICLE_TEXT, again=again)
+        make(False)
+        self.assertEqual(self.sent('crosswords.php', 'add'), [])
+        kept = dict(article['hard_solved'])
+        self.assertEqual((article['hard_unsolved'], bool(kept)), (set(stuck), True))
+        self.prompts.clear()
+        make(True)
+        grid, = self.sent('crosswords.php', 'add')
+        answers = {e['answer'] for e in cw.number_entries(grid['grid'])}
+        self.assertNotIn(stuck[0], answers)
+        asked = {w for p in self.prompts if 'for a hard crossword' in p for w in re.findall(r'^- ([a-z]+) \(', p, re.M)}
+        self.assertFalse(asked & set(kept))
 
     def test_an_api_without_hard_games_gets_none(self):
         out, order = self.run_with([{'id': 1, 'url': 'https://ex.com/1', 'title': 'T',

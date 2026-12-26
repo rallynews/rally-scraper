@@ -90,6 +90,11 @@ TEXT_MAX = 12000
 
 STORY_WORD_DAYS = 14
 
+# At least one story in this many gets a hard game (Sam, 2026-12-26). A
+# minimum, not a limit: every story is tried once.
+HARD_AT_LEAST_ONE_IN = 4
+HARD_TRIES = 3
+
 THEMES = ['nature', 'food', 'feelings', 'people', 'places', 'home', 'animals', 'music', 'arts',
           'sport', 'science', 'weather', 'time', 'play', 'travel', 'work', 'everyday']
 
@@ -509,6 +514,42 @@ def solve_and_fix_clues(entries, clue_for, defs, budget, title):
     return clue_for
 
 
+# Words too plain to be what a story is about.
+PLAIN_WORDS = set("""about above after again also amid among and any are back been being both but can came come could days did does
+done down each else even ever every few first for four from gave get gets give goes going gone good got had has have her here
+hers him his how into its just last less like long look lot made make makes many may men met more most much must near need
+never new next nine not now off often old once one only onto other our out over own part per put said same saw say says see
+seen set she should since six some soon still such take taken ten than that the their them then there these they thing this
+those three time times told too took two under until upon use used very was way week well went were what when where which
+while who whom whose why will with would year years yet you your""".split())
+
+
+def rescue_crossword(article, text, known, recent, rng):
+    """A Crossjoy that needs no model, for a story left without any game: a grid
+    around a word from the story itself, filled only with bank words whose
+    definition can stand as their clue. Returns (grid, {word: clue}, story
+    words), or None when no word of the story fits."""
+    clue_for = {}
+    for w, k in known.items():
+        clue = str(k.get('definition') or '').strip().rstrip('.')
+        if k.get('status') == 'live' and k.get('tier') in ('positive', 'wholesome') \
+                and crossword.MIN_ENTRY <= len(w) <= crossword.MAX_ENTRY and clue_ok(clue, w):
+            clue_for[w] = clue
+    body = re.findall(r"(?<![\w'’-])[a-z]{3,5}(?![\w'’-])", '\n'.join([text, article.get('summary') or '']))
+    title = re.findall(r"(?<![\w'’-])[a-z]{3,5}(?![\w'’-])", (article.get('title') or '').lower())
+    usable = lambda words: [w for w in dict.fromkeys(words) if w in clue_for and w not in PLAIN_WORDS]
+    often = sorted(usable(body), key=lambda w: -body.count(w))[:20]
+    # Headline words the article also uses in lower case come first: those are
+    # words, not names. Then the article's own, then the rest of the headline.
+    # The search gives up on an unlucky order, so each is given a few.
+    for seeds in ([w for w in usable(title) if w in body], often, usable(title)):
+        for _ in range(4 if seeds else 0):
+            grid = crossword.build_grid(list(clue_for), seeds, recent, rng)
+            if grid:
+                return grid, clue_for, set(seeds)
+    return None
+
+
 def make_games(article, ctx, budget, rng, dry_run=False, fetch=fetch_article_text):
     """Trivia, Joyword answer and crossword for one story — whichever it still needs."""
     needs = article.get('needs') or {'trivia': True, 'word': True, 'crossword': True}
@@ -516,10 +557,30 @@ def make_games(article, ctx, budget, rng, dry_run=False, fetch=fetch_article_tex
     if not budget.can_call(4):
         print('      … model-call budget or time used up for this run')
         return False
+    # Whether the story has any game yet: every story should end up with one.
+    article['has_game'] = not all(needs.get(k) for k in ('trivia', 'word', 'crossword'))
+
+    def rescued():
+        """The model-free Crossjoy, only for a story that would have nothing."""
+        if article['has_game']:
+            return False
+        found = rescue_crossword(article, text, ctx['known'], ctx['recent'], rng)
+        if not found:
+            return False
+        grid, clue_for, mine = found
+        clues = [{'num': e['num'], 'dir': e['dir'], 'row': e['row'], 'col': e['col'], 'clue': clue_for[e['answer']],
+                  **({'article_url': article['url']} if e['answer'] in mine else {})}
+                 for e in crossword.number_entries(grid)]
+        if api(CROSSWORDS_API_URL, WORDS_API_KEY, {'action': 'add', 'article_url': article['url'],
+                                                  'size': len(grid), 'grid': grid, 'clues': clues}, dry_run):
+            article['has_game'] = True
+            print(f"      ✓ crossword {len(grid)}×{len(grid)}, plain clues so the story has a game: {' / '.join(grid)}")
+        return article['has_game']
 
     text, origin = story_text(article, fetch)
     if not text:
         reject(article, 'fetch', origin, dry_run=dry_run)
+        rescued()
         return True
     print(f"      text: {len(text)} chars from the {origin}")
 
@@ -528,6 +589,7 @@ def make_games(article, ctx, budget, rng, dry_run=False, fetch=fetch_article_tex
         return False
     if not draft:
         reject(article, 'writer', 'writer gave no usable reply', WRITER_MODEL, dry_run)
+        rescued()
         return True
 
     trivia, why = (None, '')
@@ -562,12 +624,13 @@ def make_games(article, ctx, budget, rng, dry_run=False, fetch=fetch_article_tex
         if problem:
             reject(article, 'checker', problem, CHECKER_MODEL, dry_run)
         else:
-            api(TRIVIA_API_URL, TRIVIA_API_KEY, {
+            sent = api(TRIVIA_API_URL, TRIVIA_API_KEY, {
                 'action': 'add', 'article_url': article['url'], 'kind': trivia['kind'],
                 'question': trivia['question'], 'options': trivia['options'],
                 'answer_index': trivia['answer_index'], 'explanation': trivia['explanation'],
                 'writer_model': WRITER_MODEL, 'checker_model': CHECKER_MODEL,
             }, dry_run)
+            article['has_game'] = article['has_game'] or bool(sent)
             article['easy_question'] = trivia['question']  # the hard one asks something else
             print(f"      ✓ trivia ({trivia['kind']}): {trivia['question'][:70]}")
 
@@ -591,7 +654,8 @@ def make_games(article, ctx, budget, rng, dry_run=False, fetch=fetch_article_tex
                           'theme': joyword.get('theme') if joyword.get('theme') in THEMES else None,
                           'definition': joyword.get('definition'), 'article_url': article['url'], 'added_by': 'job'})
     if new_words:
-        api(WORDS_API_URL, WORDS_API_KEY, {'action': 'add', 'words': new_words}, dry_run)
+        sent = api(WORDS_API_URL, WORDS_API_KEY, {'action': 'add', 'words': new_words}, dry_run)
+        article['has_game'] = article['has_game'] or bool(sent and joyword)
         for nw in new_words:
             known[nw['word']] = {'tier': nw['tier'], 'status': 'hidden' if nw['tier'] == 'excluded' else 'live',
                                  'definition': nw.get('definition'), 'article_id': None,
@@ -615,8 +679,9 @@ def make_games(article, ctx, budget, rng, dry_run=False, fetch=fetch_article_tex
         bank = [w for w in known if live(w) and 3 <= len(w) <= 5]
         grid = crossword.build_grid(bank, list(story_clues), ctx['recent'], rng) if story_clues else None
         if not grid:
-            reject(article, 'crossword', 'no story word could be built into a grid' if story_clues
-                   else 'no usable story words', dry_run=dry_run)
+            if not rescued():
+                reject(article, 'crossword', 'no story word could be built into a grid' if story_clues
+                       else 'no usable story words', dry_run=dry_run)
             return True
         entries = crossword.number_entries(grid)
         clue_for = {e['answer']: story_clues[e['answer']] for e in entries if e['answer'] in story_clues}
@@ -631,13 +696,16 @@ def make_games(article, ctx, budget, rng, dry_run=False, fetch=fetch_article_tex
         if outage(budget):
             return False
         if not checked:
+            if rescued():
+                return True
             reject(article, 'crossword', 'some entries have no solvable clue', CHECKER_MODEL, dry_run)
             return True
         clues = [{'num': e['num'], 'dir': e['dir'], 'row': e['row'], 'col': e['col'], 'clue': checked[e['answer']],
                   **({'article_url': article['url']} if e['answer'] in story_clues else {})}
                  for e in entries]
-        api(CROSSWORDS_API_URL, WORDS_API_KEY, {'action': 'add', 'article_url': article['url'],
-                                               'size': len(grid), 'grid': grid, 'clues': clues}, dry_run)
+        if api(CROSSWORDS_API_URL, WORDS_API_KEY, {'action': 'add', 'article_url': article['url'],
+                                                  'size': len(grid), 'grid': grid, 'clues': clues}, dry_run):
+            article['has_game'] = True
         print(f"      ✓ crossword {len(grid)}×{len(grid)}: {' / '.join(grid)}")
     return True
 
@@ -902,14 +970,17 @@ def show(lines):
         print(f"        │ {line}")
 
 
-def make_hard_games(article, ctx, budget, rng, dry_run=False, fetch=fetch_article_text):
+def make_hard_games(article, ctx, budget, rng, dry_run=False, fetch=fetch_article_text, again=False):
     """The hard trivia, Joyword and crossword for one story — whichever it still
     lacks. False when the run should stop.
 
     Whatever fails is recorded as one reject for the story, not one per game: a
-    story is left alone after two, and one bad try shouldn't use both up."""
+    story is left alone after two, and one bad try shouldn't use both up. For
+    the same reason nothing is recorded for a further try in the same run
+    (`again`). A further try keeps the crossword clues already solved, and drops
+    the words that defeated every clue."""
     needs = hard_needs(article)
-    print(f"\n  ▸ HARD {article.get('title', '')[:70]}  (needs {', '.join(k for k, v in needs.items() if v)})")
+    print(f"\n  ▸ HARD{' AGAIN' if again else ''} {article.get('title', '')[:70]}  (needs {', '.join(k for k, v in needs.items() if v)})")
     if not budget.can_call(HARD_CALLS):
         print('      … model-call budget or time used up for this run')
         return False
@@ -919,6 +990,7 @@ def make_hard_games(article, ctx, budget, rng, dry_run=False, fetch=fetch_articl
     def result(game, problem=None, stage=None, model=None):
         made, tried = tally.get(game, (0, 0))
         tally[game] = (made + (problem is None), tried + 1)
+        article['hard_made'] = article.get('hard_made', 0) + (problem is None)
         if problem is not None:
             failed.append((stage, problem, model))
 
@@ -926,7 +998,9 @@ def make_hard_games(article, ctx, budget, rng, dry_run=False, fetch=fetch_articl
         if failed and time.time() >= budget.deadline:
             print('      … out of time — this story is tried again next scrape')
             return False
-        if failed:
+        if failed and again:
+            print('      ✗ ' + '; '.join(f'{s}: {p}' for s, p, _ in failed))
+        elif failed:
             reject(article, failed[0][0], '; '.join(f'{s}: {p}' for s, p, _ in failed) if len(failed) > 1 else failed[0][1],
                    failed[0][2], dry_run, 'hard')
         return True
@@ -1029,21 +1103,23 @@ def make_hard_games(article, ctx, budget, rng, dry_run=False, fetch=fetch_articl
     if needs['crossword']:
         live = lambda w: known.get(w, {}).get('status') == 'live' and known[w].get('tier') in ('positive', 'wholesome')
         story_clues = {}
+        solved = article.setdefault('hard_solved', {})
+        hopeless = article.setdefault('hard_unsolved', set())
         for c in story_words:
-            if live(c['word']):
+            if live(c['word']) and c['word'] not in hopeless:
                 clue = str(c.get('clue') or '').strip()
                 story_clues.setdefault(c['word'], clue if clue_ok(clue, c['word']) else '')
-        grid = crossword.build_grid([w for w in known if live(w)], list(story_clues), ctx['recent'], rng, hard=True) \
-            if story_clues else None
+        grid = crossword.build_grid([w for w in known if live(w) and w not in hopeless], list(story_clues),
+                                    set(solved) or ctx['recent'], rng, hard=True) if story_clues else None
         if not grid:
             result('Crossjoy', 'no story word could be built into a 7×7 grid' if story_clues
                    else 'no usable story words', 'crossword')
             return finish()
         entries = crossword.number_entries(grid)
-        words = [e['answer'] for e in entries]
+        words = [e['answer'] for e in entries if e['answer'] not in solved]
         clue_for = {w: story_clues[w] for w in words if story_clues.get(w)}
-        reply = call_json(WRITER_MODEL, hard_clue_prompt([(w, defs.get(w, '')) for w in words if w not in clue_for],
-                                                         article.get('title', '')), budget, 900)
+        unclued = [(w, defs.get(w, '')) for w in words if w not in clue_for]
+        reply = call_json(WRITER_MODEL, hard_clue_prompt(unclued, article.get('title', '')), budget, 900) if unclued else {}
         new = (reply or {}).get('clues')
         for w, c in (new if isinstance(new, dict) else {}).items():
             if w in words and w not in clue_for and isinstance(c, str) and clue_ok(c, w):
@@ -1051,6 +1127,9 @@ def make_hard_games(article, ctx, budget, rng, dry_run=False, fetch=fetch_articl
         clues, unsolved = solved_clues(words, clue_for, defs, budget)
         if outage(budget):
             return False
+        solved.update(clues)
+        hopeless.update(unsolved)
+        clues = solved
         if unsolved:
             result('Crossjoy', f"no clue the checker could solve for {', '.join(unsolved)}", 'crossword', CHECKER_MODEL)
             return finish()
@@ -1080,6 +1159,9 @@ def fill_check(known, recent, rng, tries=20):
         filled += bool(crossword.build_grid(bank, rng.sample(bank, 5), recent, rng, hard=True))
     print(f"  7×7 fill check on the live bank ({len(bank)} words): {filled} of {tries} filled, "
           f"{(time.time() - start) / tries:.2f}s each")
+    plain = sum(clue_ok(str(known[w].get('definition') or '').strip().rstrip('.'), w) for w in bank)
+    print(f"  {plain} of them have a definition that can stand as a clue, for the plain crossword a story "
+          f"gets when nothing else works")
     return filled, tries
 
 
@@ -1143,11 +1225,22 @@ def run(dry_run=False, limit=None):
             break
         done += 1
     easy_calls, easy_cost = budget.calls, budget.cost
-    hard_done = 0
+    hard_done, tried = 0, []
     for article in hard if going else []:
         if not make_hard_games(article, ctx, budget, rng, dry_run, fetch):
             break
         hard_done += 1
+        tried.append(article)
+    # Counted over the stories that had no hard game before this run.
+    new = [a for a in tried if all(hard_needs(a).values())]
+    target = -(-len(new) // HARD_AT_LEAST_ONE_IN)
+    has_hard = lambda: sum(1 for a in new if a.get('hard_made'))
+    if hard_done == len(tried) and not budget.down:
+        for article in [a for a in new if not a.get('hard_made')] * (HARD_TRIES - 1):
+            if has_hard() >= target:
+                break
+            if not article.get('hard_made') and not make_hard_games(article, ctx, budget, rng, dry_run, fetch, again=True):
+                break
 
     def summary(name, stories, calls, cost):
         each = f" — {calls / stories:.1f} calls and ${cost / stories:.5f} a story" if stories else ''
@@ -1158,6 +1251,12 @@ def run(dry_run=False, limit=None):
     summary('Hard set', hard_done, budget.calls - easy_calls, budget.cost - easy_cost)
     if ctx.get('hard_tally'):
         print('    made: ' + ', '.join(f'{game} {made} of {tried}' for game, (made, tried) in ctx['hard_tally'].items()))
+    without = [a for a in easy[:done] if not a.get('has_game')]
+    print(f"  Stories with at least one game: {done - len(without)} of {done} worked"
+          + ''.join(f"\n    ⚠ none for: {a.get('title', '')[:70]}" for a in without))
+    if new:
+        print(f"  New stories with at least one hard game: {has_hard()} of {len(new)} tried "
+              f"({'meets' if has_hard() >= target else '⚠ BELOW'} the 1 in {HARD_AT_LEAST_ONE_IN} minimum)")
     if hard_done < len(hard):
         print(f"    {len(hard) - hard_done} stories still wait for their hard set")
     print(f"  Joyscroll games: {len(articles)} stories listed, {budget.calls} model calls "

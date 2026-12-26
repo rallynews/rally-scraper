@@ -47,6 +47,18 @@ they only ever get the calls left over, and their failures are counted apart: a
 hard game that can't be made never costs a story its easy ones. A 6-letter word
 never goes into a crossword, and a hard grid never falls back to a smaller one.
 
+**Two minimums** (Sam, 2026-12-26), for stories the player can read:
+
+- *Every story gets at least one game.* If everything else fails, it gets a
+  Crossjoy around one of its own words with the bank's definitions as clues,
+  which needs no model (`rescue_crossword`).
+- *At least one story in four gets a hard game* (`HARD_AT_LEAST_ONE_IN`), counted
+  over each run's new stories. Every story is tried once; if too few succeed,
+  the failed ones get up to two more tries in the same run. The checks are never
+  loosened to reach it.
+
+Each run's log says whether both were met, and names any story left without.
+
 It is the last thing a scrape does (`joyscroll_games.py`, called after the
 articles are saved), and it works from the API's list of recent stories still
 missing a piece, so a story that failed in one scrape is tried again in the
@@ -71,8 +83,8 @@ link back to the source. When the page can't be read (a paywall, a consent
 wall), the question is written from the summary and opening paragraph the
 scraper already has.
 
-**Cost is capped:** at most six model calls per story, seven more for its hard
-set, and `JOYSCROLL_MAX_CALLS`
+**Cost is capped:** at most six model calls per story, seven more for each
+try at its hard set, and `JOYSCROLL_MAX_CALLS`
 (default 120) per run, plus a 15-minute time limit. The games' summary lines in
 each scrape's log give the calls used and what OpenRouter charged for them, for
 the easy and the hard set apart, with the average per story.
