@@ -6,8 +6,7 @@ the story. All three are tied to the story, so the app can always say "Read
 the story".
 
 Then, once every story has had its turn, a hard set for the same stories: a
-finer trivia question, a 6-letter Joyword and a 7×7 Crossjoy with trickier
-clues (see THE HARD SET below).
+finer trivia question, a 6-letter Joyword and a bigger, 7×7 Crossjoy (see THE HARD SET below).
 
 Runs at the end of every scrape (scraper.py) and by hand:
 
@@ -714,16 +713,20 @@ def make_games(article, ctx, budget, rng, dry_run=False, fetch=fetch_article_tex
 # THE HARD SET
 # ═══════════════════════════════════════════════════════════════
 # A second, harder game of each kind for the same story: trivia on a finer
-# detail, a 6-letter Joyword, a 7×7 Crossjoy with trickier clues. Made after
+# detail, a 6-letter Joyword, a 7×7 Crossjoy (its size is what makes it hard; the
+# clues are as clear as an easy one's — Sam, 2026-12-26). Made after
 # every easy game of the run, so the easy ones always have first call on the
 # budget. The content rules are the same.
 
 HARD_LENGTH = 6
-# The most calls one story's hard set makes: writer, checker (asked again when
-# it gives no verdict on the trivia), clues, solver, rewrite, solver.
-HARD_CALLS = 7
+# The most calls one story's hard set usually makes: writer, checker (asked again
+# when it gives no verdict on the trivia), headline test, clues, solver, rewrite,
+# solver. A grid with a word nobody can solve is refilled without it, up to
+# HARD_GRIDS grids in all and four more calls each time.
+HARD_CALLS = 8
+HARD_GRIDS = 3
 
-TIME_RELATIVE = re.compile(r'\b(this (?:year|month|week|season)|last (?:year|month|week)|next (?:year|month|week)|'
+TIME_RELATIVE = re.compile(r'\b(this (?:year|month|week|season|christmas|easter|holiday|spring|summer|autumn|fall|winter)|last (?:year|month|week)|next (?:year|month|week)|'
                            r'currently|recently|right now|nowadays|today|yesterday|tomorrow)\b', re.I)
 
 # What the checker may find wrong with a hard question. It names the ones that
@@ -737,13 +740,79 @@ TRIVIA_PROBLEMS = {
 }
 
 
+# Six-letter words with nothing in them to guess at: never a hard Joyword.
+PLAIN_SIX = set("""across action actual afford almost always amount annual anyone appear around attend became become
+before behind better beyond bottom called cannot caused coming common decide during either enough entire except expect
+facing figure former having inside itself latest likely listed longer mainly making matter method mostly moving nearly
+number obtain office others partly people period person placed policy rather reason recent remain report result second
+seemed should showed simply single system taking though toward trying unless update useful using versus wanted within
+""".split())
+
+
+def inflected(word):
+    """True for a plural, -ed, -ing or -ly form of a shorter word (hippos, guided,
+    freely): a duller answer than the word itself."""
+    small = load_small_words()
+    for ending in ('s', 'es', 'ed', 'd', 'ing', 'ly'):
+        if word.endswith(ending) and not word.endswith('ss') and (
+                word[:-len(ending)] in small or ending == 'ing' and word[:-3] + 'e' in small):
+            return True
+    return False
+
+
+_small_words = None
+
+
+def load_small_words():
+    global _small_words
+    if _small_words is None:
+        _small_words = load_dictionary()
+    return _small_words
+
+
+def by_character(candidates, tiers, known):
+    """Joyword candidates with the most to them first: uplifting words before
+    merely pleasant ones, whole words before inflected ones, and otherwise in the
+    writer's order. Plain ones are dropped."""
+    tier = lambda w: known.get(w, {}).get('tier') or tiers.get(w)
+    return sorted((c for c in candidates if c['word'] not in PLAIN_SIX),
+                  key=lambda c: (tier(c['word']) != 'positive', inflected(c['word'])))
+
+
+def told_by_headline(answer, title):
+    """True when most of the answer's own words are in the headline, which the
+    player can see: "pygmy hippo" under "Rare pygmy hippo born at zoo"."""
+    words = lambda t: {w[:5] for w in re.findall(r'[a-z0-9]+', normalise(t))
+                       if w not in PLAIN_WORDS and (len(w) > 2 or w.isdigit())}
+    mine = words(answer)
+    return bool(mine) and len(mine & words(title)) / len(mine) >= 0.6
+
+
+def headline_prompt(title, trivia):
+    lines = '\n'.join(f'{i}: {o}' for i, o in enumerate(trivia['options']))
+    return f"""You have seen only this news headline, not the article: "{title}"
+
+Question: {trivia['question']}
+{lines}
+
+Which option is right? Say whether the headline or common knowledge really tells you ("sure") or you are guessing ("guess").
+Reply with one JSON object: {{"answer_index": <0-3>, "confidence": "sure" or "guess"}}"""
+
+
+def too_easy(trivia, title, budget):
+    """True when the checker, shown the headline alone, is sure of the right answer."""
+    reply = call_json(CHECKER_MODEL, headline_prompt(title, trivia), budget, 100) or {}
+    return str(reply.get('answer_index')) == str(trivia['answer_index']) \
+        and str(reply.get('confidence')).strip().lower() == 'sure'
+
+
 def story_six_letter_words(text, dictionary, known, limit=30):
     """Six-letter words the article itself uses that no story has yet, most
     used first: real words of the right length for the writer to choose from."""
     counts = {}
     for w in re.findall(r"(?<![\w'’-])[a-z]{6}(?![\w'’-])", text):
         k = known.get(w)
-        if w in dictionary and not (k and (k['tier'] == 'excluded' or k['status'] != 'live' or k.get('article_id'))):
+        if w in dictionary and w not in PLAIN_SIX and not (k and (k['tier'] == 'excluded' or k['status'] != 'live' or k.get('article_id'))):
             counts[w] = counts.get(w, 0) + 1
     return sorted(counts, key=lambda w: -counts[w])[:limit]
 
@@ -751,30 +820,32 @@ def story_six_letter_words(text, dictionary, known, limit=30):
 def hard_writer_prompt(article, text, needs, easy_question='', word_ideas=()):
     want, rules = [], []
     if needs.get('trivia'):
-        want.append('"trivia": {"question": "...", "options": ["...", "...", "...", "..."], '
+        want.append('"trivia": [{"question": "...", "options": ["...", "...", "...", "..."], '
                     '"answer_index": <0-3>, "explanation": "<one line>", '
-                    '"support": "<one exact sentence copied from the article that proves the answer>"}')
-        rules.append(f"""Rules for the trivia question:
-- HARD: ask about a finer detail of the good news (which one, how, what came first, what made the difference), not the headline or the main point.{f'''
+                    '"support": "<one exact sentence copied from the article that proves the answer>"}, '
+                    '... three questions about three different details, best first]')
+        rules.append(f"""Rules for the trivia questions:
+- HARD: ask about a finer detail from deep in the article (a number, a place, a method, who did what, what came first). The headline is shown with the question, so nothing in the headline may be the answer, and no one should be able to work the answer out from it.{f'''
 - Players may already have had this easier question, so ask about something else: "{easy_question}"''' if easy_question else ''}
-- Exactly one option is right, and the article says so outright. The three wrong options are close: the same kind of thing, the same length and tone, each one tempting, each one clearly wrong according to the article. Never "all of them" or "none of them".
+- Exactly one option is right, and the article says so outright. The three wrong options are close: the same kind of thing, the same length and tone, each one tempting, each one clearly wrong. No wrong option may overlap with the right one or be partly true: if the answer is "Christmas gifts", then "toys" is not a wrong option. Never "all of them" or "none of them".
 - Not answerable from general knowledge. No tricks of wording.
 - Written fresh in plain words. Never copy a sentence of the article into the question, options or explanation.
-- No time-relative words (this year, currently, recently, today). No fear, blame or negative framing.
+- No time-relative words (this year, this Christmas, currently, recently, today). No fear, blame or negative framing.
 - "support" is the exception: it must be one sentence copied exactly from the article text.""")
     if needs.get('word'):
         want.append('"joyword": [{"word": "<six letters>", "definition": "<one line, without the word>", '
                     f'"theme": "<one of {", ".join(THEMES)}>"}}, ... eight candidates, best first]')
         rules.append(f"""Rules for "joyword":
 - Exactly SIX letters, like garden, spring, bright or wonder. Count them.
-- Tied to what happened in the story.{f'''
+- Tied to what happened in the story, and a word with some character: something you can picture or feel (meadow, candle, breeze, wonder), not a plain working word (attend, during, people).
+- Whole words, not plurals or -ed, -ing or -ly forms.{f'''
 - Six-letter words from the article, to use where they are pleasant: {", ".join(word_ideas)}. Add your own.''' if word_ideas else ''}""")
     if needs.get('crossword'):
         want.append('"story_words": [{"word": "<3 to 5 letters>", "definition": "<one line, without the word>", '
-                    '"clue": "<tricky crossword clue pointing at this story>"}, ... six to eight]')
+                    '"clue": "<crossword clue pointing at this story>"}, ... six to eight]')
         rules.append(f"""Rules for "story_words":
 - 3, 4 or 5 letters, never longer. Tied to what happened in the story.
-- Clues: under 12 words, never contain the answer, never quote the article. {TRICKY}""")
+- Clues: under 12 words, never contain the answer, never quote the article. {CLEAR}""")
     return f"""You make the HARD games for Joyscroll, a good-news app from Rally. Every game links back to the story it came from, so it should make people curious about the good news.
 
 Story headline: {article.get('title', '')}
@@ -794,14 +865,13 @@ Every word you propose: a real, common English word, lowercase letters only, no 
 """
 
 
-TRICKY = ("Trickier than a beginner's crossword: use a second meaning, a light play on words or a less obvious angle, "
-          "not the plain dictionary meaning. Still upbeat and fair: someone who sees only the clue and the number of "
-          "letters should land on exactly this word.")
+CLEAR = ("Clear, upbeat and fair: someone who sees only the clue and the number of letters should land on exactly this "
+         "word. Suitable for all ages: nothing suggestive, medical or sad.")
 
 
 def hard_clue_prompt(items, story_title):
     lines = '\n'.join(f'- {w} ({len(w)} letters){": " + d if d else ""}' for w, d in items)
-    return f"""Write a crossword clue for each word below, for a hard crossword about the good-news story "{story_title}". {TRICKY} Under 12 words; never contain the word itself or a form of it.
+    return f"""Write a crossword clue for each word below, for a big crossword about the good-news story "{story_title}". Dictionary-style clues are fine. {CLEAR} Under 12 words; never contain the word itself or a form of it.
 
 {lines}
 
@@ -810,16 +880,16 @@ Reply with one JSON object: {{"clues": {{"<word>": "<clue>", ...}}}}"""
 
 def reclue_prompt(items):
     lines = '\n'.join(f'- {w} ({len(w)} letters){": " + d if d else ""}' for w, d in items)
-    return f"""These crossword answers had clues nobody could solve. For each word write two new, upbeat clues that point at exactly that word and no other of its length: first a clever one, then a plainer one. Under 12 words; never contain the word itself or a form of it.
+    return f"""These crossword answers had clues nobody could solve. For each word write two new, different clues that point at exactly that word and no other of its length. {CLEAR} Under 12 words; never contain the word itself or a form of it.
 
 {lines}
 
-Reply with one JSON object: {{"clues": {{"<word>": ["<clever clue>", "<plainer clue>"], ...}}}}"""
+Reply with one JSON object: {{"clues": {{"<word>": ["<clue>", "<another clue>"], ...}}}}"""
 
 
 def hard_solver_prompt(clues):
     lines = '\n'.join(f'{i}. {c} ({n} letters)' for i, (c, n) in enumerate(clues, 1))
-    return f"""Solve these crossword clues. Each answer is one common English word of exactly the length shown. Clues may use second meanings or light wordplay.
+    return f"""Solve these crossword clues. Each answer is one common English word of exactly the length shown.
 
 {lines}
 
@@ -836,7 +906,8 @@ Question: {trivia['question']}
 Options:
 {lines}
 Explanation shown afterwards: {trivia['explanation']}
-Return "trivia": {{"right": [<the number of every option that could fairly be called right going by the article>], "stated": <true if the article states the answer outright, false if it has to be guessed or worked out>, "problems": [<the names that apply from the list below, or nothing>], "reason": "<one line>"}}
+Return "trivia": {{"options": [<for each option in order: "right", "arguable" or "wrong">], "stated": <true if the article states the answer outright, false if it has to be guessed or worked out>, "problems": [<the names that apply from the list below, or nothing>], "reason": "<one line>"}}
+An option is "arguable" when a fair player could defend it: the article says it too, it overlaps with the right answer, or it is partly true.
 Possible problems:
 {problems}""")
     if words:
@@ -862,7 +933,7 @@ def hard_trivia_verdict(reply):
     """The checker's verdict on the trivia, wherever it put it, or None."""
     reply = reply or {}
     v = reply.get('trivia') if isinstance(reply.get('trivia'), dict) else reply
-    return v if isinstance(v.get('right'), list) else None
+    return v if isinstance(v.get('options'), list) else None
 
 
 def judge_hard_trivia(trivia, verdict):
@@ -871,12 +942,11 @@ def judge_hard_trivia(trivia, verdict):
     if not verdict:
         return 'checker gave no verdict'
     reason = str(verdict.get('reason') or '')
-    try:
-        right = {int(i) for i in verdict['right']}
-    except (TypeError, ValueError):
-        return 'checker gave no answer'
-    if right != {trivia['answer_index']}:
-        return f"checker finds {sorted(right)} right, writer {trivia['answer_index']}: {reason}"[:300]
+    marks = [str(m).strip().lower() for m in verdict['options']]
+    if len(marks) != len(trivia['options']):
+        return 'checker did not judge every option'
+    if marks != ['right' if i == trivia['answer_index'] else 'wrong' for i in range(len(marks))]:
+        return f"not one clear answer ({', '.join(marks)}; writer's is {trivia['answer_index']}): {reason}"[:300]
     if verdict.get('stated') is not True:
         return f'the article does not state the answer: {reason}'[:300]
     problems = verdict.get('problems')
@@ -887,8 +957,8 @@ def judge_hard_trivia(trivia, verdict):
     return ''
 
 
-def clean_hard_trivia(raw, text, rng):
-    """The writer's hard question, checked and with its options shuffled (a
+def clean_hard_trivia(raw, text, rng, title=''):
+    """One of the writer's hard questions, checked and with its options shuffled (a
     writer favours some positions), or (None, stage, reason)."""
     trivia, why = clean_trivia(raw)
     if not trivia:
@@ -899,6 +969,8 @@ def clean_hard_trivia(raw, text, rng):
         return None, 'writer', 'an all-of-them or none-of-them option'
     if not quote_found(trivia['support'], text):
         return None, 'quote', 'supporting sentence is not in the article'
+    if told_by_headline(trivia['options'][trivia['answer_index']], title):
+        return None, 'writer', 'the headline gives the answer'
     right = trivia['options'][trivia['answer_index']]
     rng.shuffle(trivia['options'])
     trivia['answer_index'] = trivia['options'].index(right)
@@ -937,7 +1009,8 @@ def solved_clues(words, clue_for, defs, budget):
             options = options if isinstance(options, list) else [options]
             options = [o.strip() for o in options if isinstance(o, str)] + [defs.get(w, '').strip().rstrip('.')]
             pairs += [(w, o) for o in dict.fromkeys(options) if clue_ok(o, w)]
-        right = blind_solve(pairs, budget)
+        # Out of order, so one word's clues don't sit together and hint at it.
+        right = blind_solve(sorted(pairs, key=lambda p: p[1]), budget)
         for w, c in pairs:
             if (w, c) in right:
                 out.setdefault(w, c)
@@ -977,8 +1050,7 @@ def make_hard_games(article, ctx, budget, rng, dry_run=False, fetch=fetch_articl
     Whatever fails is recorded as one reject for the story, not one per game: a
     story is left alone after two, and one bad try shouldn't use both up. For
     the same reason nothing is recorded for a further try in the same run
-    (`again`). A further try keeps the crossword clues already solved, and drops
-    the words that defeated every clue."""
+    (`again`), which keeps the crossword clues already solved."""
     needs = hard_needs(article)
     print(f"\n  ▸ HARD{' AGAIN' if again else ''} {article.get('title', '')[:70]}  (needs {', '.join(k for k, v in needs.items() if v)})")
     if not budget.can_call(HARD_CALLS):
@@ -1010,6 +1082,14 @@ def make_hard_games(article, ctx, budget, rng, dry_run=False, fetch=fetch_articl
         failed.append(('fetch', origin, None))
         return finish()
     print(f"      text: {len(text)} chars from the {origin}")
+    if needs['trivia'] and origin != 'article':
+        # A summary has no finer detail to ask about. Only counted against the
+        # story when there is nothing else to make for it.
+        print('      … too short for a hard question')
+        needs['trivia'] = False
+        if not any(needs.values()):
+            failed.append(('fetch', 'only a summary to go on, too short for a hard question', None))
+            return finish()
 
     known, dictionary, six = ctx['known'], ctx['dictionary'], ctx['hard_dictionary']
     ideas = story_six_letter_words(text, six, known) if needs['word'] else []
@@ -1024,7 +1104,13 @@ def make_hard_games(article, ctx, budget, rng, dry_run=False, fetch=fetch_articl
 
     trivia = None
     if needs['trivia']:
-        trivia, stage, why = clean_hard_trivia(draft.get('trivia'), text, rng)
+        # The first of the writer's questions that holds up.
+        drafts = draft.get('trivia')
+        stage, why = 'writer', 'no trivia in the reply'
+        for raw in drafts if isinstance(drafts, list) else [drafts]:
+            trivia, stage, why = clean_hard_trivia(raw, text, rng, article.get('title', ''))
+            if trivia:
+                break
         if not trivia:
             result('trivia', why, stage, WRITER_MODEL)
 
@@ -1041,9 +1127,9 @@ def make_hard_games(article, ctx, budget, rng, dry_run=False, fetch=fetch_articl
         reply = call_json(CHECKER_MODEL, hard_checker_prompt(article, text, trivia, proposed), budget, 1000) or {}
         if trivia and not hard_trivia_verdict(reply) and not budget.down:
             # No verdict is the checker's slip, not the question's fault.
-            again = call_json(CHECKER_MODEL, hard_checker_prompt(article, text, trivia,
+            second = call_json(CHECKER_MODEL, hard_checker_prompt(article, text, trivia,
                                                                  [] if reply.get('words') else proposed), budget, 1000) or {}
-            reply = {'words': reply.get('words') or again.get('words'), 'trivia': hard_trivia_verdict(again)}
+            reply = {'words': reply.get('words') or second.get('words'), 'trivia': hard_trivia_verdict(second)}
     if outage(budget):
         return False
     tiers = reply.get('words') if isinstance(reply.get('words'), dict) else {}
@@ -1052,7 +1138,12 @@ def make_hard_games(article, ctx, budget, rng, dry_run=False, fetch=fetch_articl
     # ── Trivia ──
     if trivia:
         problem = judge_hard_trivia(trivia, hard_trivia_verdict(reply))
+        if not problem and too_easy(trivia, article.get('title', ''), budget):
+            problem = 'the headline alone gives the answer'
+        if outage(budget):
+            return False
         if problem:
+            print(f"      hard trivia turned down: {trivia['question']} ({trivia['options'][trivia['answer_index']]})")
             result('trivia', problem, 'checker', CHECKER_MODEL)
         elif api(TRIVIA_API_URL, TRIVIA_API_KEY, {
                 'action': 'add', 'difficulty': 'hard', 'article_url': article['url'], 'kind': 'choice',
@@ -1067,7 +1158,8 @@ def make_hard_games(article, ctx, budget, rng, dry_run=False, fetch=fetch_articl
                      + [trivia['explanation']])
 
     # ── Joyword, and every newly judged word into the bank ──
-    joyword, tier_or_why = pick_joyword(candidates, known, tiers, six, HARD_LENGTH) if needs['word'] else (None, '')
+    joyword, tier_or_why = pick_joyword(by_character(candidates, tiers, known), known, tiers, six, HARD_LENGTH) \
+        if needs['word'] else (None, '')
     defs = {}
     for c in candidates + story_words:
         if c.get('definition'):
@@ -1104,35 +1196,45 @@ def make_hard_games(article, ctx, budget, rng, dry_run=False, fetch=fetch_articl
         live = lambda w: known.get(w, {}).get('status') == 'live' and known[w].get('tier') in ('positive', 'wholesome')
         story_clues = {}
         solved = article.setdefault('hard_solved', {})
-        hopeless = article.setdefault('hard_unsolved', set())
+        # Words that defeated every clue, for this run: they'd defeat players too.
+        hopeless = ctx.setdefault('hard_unsolved', set())
         for c in story_words:
-            if live(c['word']) and c['word'] not in hopeless:
+            if live(c['word']):
                 clue = str(c.get('clue') or '').strip()
                 story_clues.setdefault(c['word'], clue if clue_ok(clue, c['word']) else '')
-        grid = crossword.build_grid([w for w in known if live(w) and w not in hopeless], list(story_clues),
-                                    set(solved) or ctx['recent'], rng, hard=True) if story_clues else None
-        if not grid:
-            result('Crossjoy', 'no story word could be built into a 7×7 grid' if story_clues
-                   else 'no usable story words', 'crossword')
-            return finish()
-        entries = crossword.number_entries(grid)
-        words = [e['answer'] for e in entries if e['answer'] not in solved]
-        clue_for = {w: story_clues[w] for w in words if story_clues.get(w)}
-        unclued = [(w, defs.get(w, '')) for w in words if w not in clue_for]
-        reply = call_json(WRITER_MODEL, hard_clue_prompt(unclued, article.get('title', '')), budget, 900) if unclued else {}
-        new = (reply or {}).get('clues')
-        for w, c in (new if isinstance(new, dict) else {}).items():
-            if w in words and w not in clue_for and isinstance(c, str) and clue_ok(c, w):
-                clue_for[w] = c.strip()
-        clues, unsolved = solved_clues(words, clue_for, defs, budget)
-        if outage(budget):
-            return False
-        solved.update(clues)
-        hopeless.update(unsolved)
+        for attempt in range(HARD_GRIDS):
+            seeds = [w for w in story_clues if w not in hopeless]
+            grid = crossword.build_grid([w for w in known if live(w) and w not in hopeless], seeds,
+                                        set(solved) or ctx['recent'], rng, hard=True) if seeds else None
+            if not grid:
+                result('Crossjoy', 'no story word could be built into a 7×7 grid' if story_clues
+                       else 'no usable story words', 'crossword')
+                return finish()
+            entries = crossword.number_entries(grid)
+            words = [e['answer'] for e in entries if e['answer'] not in solved]
+            clue_for = {w: story_clues[w] for w in words if story_clues.get(w)}
+            unclued = [(w, defs.get(w, '')) for w in words if w not in clue_for]
+            reply = call_json(WRITER_MODEL, hard_clue_prompt(unclued, article.get('title', '')), budget, 900) \
+                if unclued else {}
+            new = (reply or {}).get('clues')
+            for w, c in (new if isinstance(new, dict) else {}).items():
+                if w in words and w not in clue_for and isinstance(c, str) and clue_ok(c, w):
+                    clue_for[w] = c.strip()
+            clues, unsolved = solved_clues(words, clue_for, defs, budget)
+            if outage(budget):
+                return False
+            solved.update(clues)
+            if not unsolved:
+                break
+            print(f"      no clue could be solved for {', '.join(unsolved)}")
+            # Only when the solver had its say: out of calls or time proves nothing.
+            if not budget.can_call(4) or attempt == HARD_GRIDS - 1:
+                result('Crossjoy', f"no clue the checker could solve for {', '.join(unsolved)}", 'crossword', CHECKER_MODEL)
+                return finish()
+            # Most of a grid unsolved is a bad reply, not bad words: don't blame them.
+            if len(unsolved) <= len(entries) // 2:
+                hopeless.update(unsolved)
         clues = solved
-        if unsolved:
-            result('Crossjoy', f"no clue the checker could solve for {', '.join(unsolved)}", 'crossword', CHECKER_MODEL)
-            return finish()
         if api(CROSSWORDS_API_URL, WORDS_API_KEY, {
                 'action': 'add', 'difficulty': 'hard', 'article_url': article['url'], 'size': len(grid), 'grid': grid,
                 'clues': [{'num': e['num'], 'dir': e['dir'], 'row': e['row'], 'col': e['col'], 'clue': clues[e['answer']],

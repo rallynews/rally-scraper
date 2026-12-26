@@ -246,7 +246,7 @@ def build_grid(bank_words, story_words, preferred=(), rng=None, hard=False):
     seed its grid. Returns the grid, or None when nothing fills.
 
     `hard` builds a 7×7 instead, or nothing: it never falls back to a smaller
-    grid. Words outside MIN_ENTRY to MAX_ENTRY (a 6-letter Joyword) are never
+    grid, and it takes the fullest layout it can. Words outside MIN_ENTRY to MAX_ENTRY (a 6-letter Joyword) are never
     used, whatever the bank holds."""
     rng = rng or random.Random()
     story = sorted({w.lower() for w in story_words if MIN_ENTRY <= len(w) <= MAX_ENTRY and w.isalpha()},
@@ -257,6 +257,11 @@ def build_grid(bank_words, story_words, preferred=(), rng=None, hard=False):
     prefer = set(preferred) | set(story)
     patterns = PATTERNS_7[:] if hard else PATTERNS_5[:]
     rng.shuffle(patterns)
+    if hard:
+        # The bigger the better: the fullest layouts (29 letters or more), in any
+        # order, before the emptier ones.
+        letters = lambda p: sum(row.count('.') for row in p)
+        patterns.sort(key=lambda p: -min(letters(p), 29))
     for seed in story:
         for pattern in patterns + ([] if hard else [PATTERN_4]):
             if not any(n == len(seed) for _, _, _, n in entries(pattern)):

@@ -338,6 +338,17 @@ class WholeStoryTest(unittest.TestCase):
         self.assertEqual(self.posted, [])
 
 
+class HardGridSizeTest(unittest.TestCase):
+    def test_the_fullest_layouts_come_first(self):
+        shapes = set()
+        for seed in range(12):
+            grid = cw.build_grid(DICT, ['bloom'], rng=random.Random(seed), hard=True)
+            self.assertEqual(cw.validate_grid(grid, DICT), [])
+            self.assertGreaterEqual(sum(c != '#' for row in grid for c in row), 29)
+            shapes.add(tuple(re.sub('[a-z]', '.', row) for row in grid))
+        self.assertGreater(len(shapes), 2)  # and they still vary
+
+
 class HardCheckTests(unittest.TestCase):
     TRIVIA = {'question': 'Which tree went in first?', 'options': ['Apple', 'Pear', 'Plum', 'Cherry'], 'answer_index': 1,
               'explanation': 'The pear led the way.', 'support': 'Neighbours planted the pear tree before the others.'}
@@ -365,10 +376,11 @@ class HardCheckTests(unittest.TestCase):
             self.assertEqual(got, stage, why)
 
     def test_exactly_one_stated_answer(self):
-        good = {'right': [1], 'stated': True, 'problems': [], 'reason': 'ok'}
+        good = {'options': ['wrong', 'right', 'wrong', 'wrong'], 'stated': True, 'problems': [], 'reason': 'ok'}
         judge = lambda **v: games.judge_hard_trivia(self.TRIVIA, {**good, **v})
         self.assertEqual(judge(), '')
-        for bad in ({'right': [1, 2]}, {'right': []}, {'right': [0]}, {'right': ['x']}, {'stated': False}, {'stated': None},
+        for bad in ({'options': ['wrong', 'right', 'right', 'wrong']}, {'options': ['arguable', 'right', 'wrong', 'wrong']},
+                    {'options': []}, {'options': ['right', 'wrong', 'wrong', 'wrong']}, {'options': ['right']}, {'stated': False}, {'stated': None},
                     {'problems': ['negative']}, {'problems': None}):
             self.assertTrue(judge(**bad), bad)
         self.assertTrue(games.judge_hard_trivia(self.TRIVIA, None))
@@ -376,6 +388,22 @@ class HardCheckTests(unittest.TestCase):
         self.assertEqual(games.hard_trivia_verdict(good), good)
         self.assertIsNone(games.hard_trivia_verdict({'words': {}}))
         self.assertIsNone(games.hard_trivia_verdict(None))
+
+    def test_the_headline_must_not_give_the_answer(self):
+        for answer, title in (('Pygmy hippo', 'Watch: Rare pygmy hippo born at Virginia zoo'),
+                              ('Christmas gifts', 'Christmas gifts bring cheer to children'),
+                              ('To fly over military bases', "UK Defense Ministry 'allows' Santa to fly over military bases")):
+            self.assertTrue(games.told_by_headline(answer, title), answer)
+        for answer, title in (('Altar servers walked with a cross', 'In pictures: Churches across Pakistan mark Christmas'),
+                              ('Forty', 'Town plants orchard')):
+            self.assertFalse(games.told_by_headline(answer, title), answer)
+        got = games.clean_hard_trivia(self.TRIVIA, self.TEXT, random.Random(1), 'Pear tree planted by neighbours')
+        self.assertEqual(got[0], None)
+
+    def test_joywords_with_character_come_first(self):
+        tiers = {'meadow': 'wholesome', 'hippos': 'positive', 'wonder': 'positive', 'attend': 'positive', 'guided': 'wholesome'}
+        order = games.by_character([{'word': w} for w in ('attend', 'guided', 'meadow', 'hippos', 'wonder')], tiers, {})
+        self.assertEqual([c['word'] for c in order], ['wonder', 'hippos', 'meadow', 'guided'])
 
     def test_pick_joyword_by_length(self):
         cands = [{'word': 'bloom'}, {'word': 'gardens'}, {'word': 'garden'}]
@@ -426,7 +454,8 @@ class HardStoryTest(WholeStoryTest):
 
     def setUp(self):
         super().setUp()
-        self.prompts = []
+        self.prompts, self.extra_trivia = [], []
+        self.headline = {'answer_index': 0, 'confidence': 'guess'}
         easy_call = games.call_json
 
         def fake(model, prompt, budget, max_tokens=900, timeout=45):
@@ -434,10 +463,10 @@ class HardStoryTest(WholeStoryTest):
             if 'You make the HARD games' in prompt:
                 budget.spend()
                 return {
-                    'trivia': {'question': 'What stood where the trees now grow?',
+                    'trivia': self.extra_trivia + [{'question': 'What stood where the trees now grow?',
                                'options': ['A car park', 'A bus depot', 'A petrol station', 'A bike shed'], 'answer_index': 0,
                                'explanation': 'Cars once idled there.',
-                               'support': 'Neighbours planted forty fruit trees where cars used to idle.'},
+                               'support': 'Neighbours planted forty fruit trees where cars used to idle.'}],
                     'joyword': [{'word': 'gardens', 'definition': 'x'}, {'word': 'grower', 'definition': 'One who tends plants.',
                                                                          'theme': 'nature'}],
                     'story_words': [{'word': 'bloom', 'definition': 'To flower.', 'clue': 'Prime of youth, ' + shift('bloom')},
@@ -445,7 +474,10 @@ class HardStoryTest(WholeStoryTest):
             if 'You check hard games' in prompt:
                 budget.spend()
                 return self.checker(prompt)
-            if 'for a hard crossword' in prompt:
+            if 'only this news headline' in prompt:
+                budget.spend()
+                return self.headline
+            if 'for a big crossword' in prompt:
                 budget.spend()
                 return {'clues': {w: f'Clue for {shift(w)}' for w in re.findall(r'^- ([a-z]+) \(', prompt, re.M)}}
             return easy_call(model, prompt, budget, max_tokens, timeout)
@@ -461,7 +493,8 @@ class HardStoryTest(WholeStoryTest):
     def agree(self, prompt):
         words = re.search(r'^Words: (.*)$', prompt, re.M)
         right = re.search(r'^(\d): A car park$', prompt, re.M)
-        return {'trivia': {'right': [int(right[1])], 'stated': True, 'problems': [], 'reason': ''} if right else None,
+        return {'trivia': {'options': ['right' if i == int(right[1]) else 'wrong' for i in range(4)], 'stated': True, 'problems': [],
+                           'reason': ''} if right else None,
                 'words': {w: 'positive' for w in words[1].split(', ')} if words else {}}
 
     def make(self, needs=('trivia', 'word', 'crossword'), budget=None):
@@ -505,8 +538,35 @@ class HardStoryTest(WholeStoryTest):
         self.assertEqual(len(self.sent('crosswords.php', 'add')), 1)
         self.assertLessEqual(self.budget.calls, games.HARD_CALLS)
 
+    def test_a_question_the_headline_answers_is_turned_down(self):
+        spot = lambda p: {'answer_index': int(re.search(r'^(\d): A car park$', p, re.M)[1]), 'confidence': 'sure'}
+        fake = games.call_json
+        games.call_json = lambda m, p, *a, **k: spot(p) if 'only this news headline' in p else fake(m, p, *a, **k)
+        self.make(needs=('trivia',))
+        self.assertEqual(self.sent('trivia.php', 'add'), [])
+        self.assertIn('headline', self.sent('trivia.php', 'reject')[0]['reason'])
+
+    def test_the_next_question_is_used_when_the_first_fails(self):
+        self.extra_trivia = [{'question': 'What did the town plant?', 'options': ['An orchard', 'A lawn', 'A hedge', 'A maze'],
+                              'answer_index': 0, 'explanation': 'x', 'support': 'not in the article at all, sorry'}]
+        self.make(needs=('trivia',))
+        self.assertEqual(self.sent('trivia.php', 'add')[0]['question'], 'What stood where the trees now grow?')
+
+    def test_a_summary_is_too_short_for_hard_trivia(self):
+        article = {'id': 1, 'url': 'https://ex.com/o', 'title': 'Town plants orchard', 'summary': ARTICLE_TEXT[:400],
+                   'needs': {'hard_trivia': True, 'hard_word': True, 'hard_crossword': False}}
+        games.make_hard_games(article, {'dictionary': DICT, 'hard_dictionary': DICT6, 'known': self.known, 'recent': set()},
+                              games.Budget(20, 600), random.Random(5), fetch=lambda url: '')
+        self.assertEqual({(e, p['action']) for e, p in self.posted}, {('words.php', 'add')})
+
+    def test_a_failure_after_a_missing_verdict_is_still_recorded(self):
+        answers = [lambda p: {'words': {}}, lambda p: {'trivia': {'options': ['wrong'] * 4, 'stated': True, 'problems': []}}]
+        self.checker = lambda p: answers.pop(0)(p)
+        self.make(needs=('trivia',))
+        self.assertEqual(len(self.sent('trivia.php', 'reject')), 1)
+
     def test_two_failures_are_one_hard_reject(self):
-        self.checker = lambda p: {**self.agree(p), 'words': {}, 'trivia': {'right': [0, 1, 2], 'stated': True, 'problems': []}}
+        self.checker = lambda p: {**self.agree(p), 'words': {}, 'trivia': {'options': ['right'] * 4, 'stated': True, 'problems': []}}
         self.known = {}
         self.make()
         reject, = self.sent('trivia.php', 'reject')
@@ -574,7 +634,7 @@ class HardStoryTest(WholeStoryTest):
         def checker(prompt):
             left[0] -= 1
             if left[0] >= 0:
-                return {'trivia': {'right': [], 'stated': True, 'problems': []}, 'words': {}}
+                return {'trivia': {'options': ['wrong'] * 4, 'stated': True, 'problems': []}, 'words': {}}
             return self.agree(prompt)
         self.checker = checker
 
@@ -598,32 +658,40 @@ class HardStoryTest(WholeStoryTest):
         self.run_with(self.hard_stories(2))
         self.assertEqual(sum('You make the HARD games' in p for p in self.prompts), 2 * games.HARD_TRIES)
 
-    def test_another_try_keeps_solved_clues_and_drops_hopeless_words(self):
-        call, stuck = games.call_json, []
+    def solver(self, wrong):
+        """A solver that never gets the words wrong(answers) picks."""
+        call = games.call_json
 
-        def solver(model, prompt, *a, **k):
+        def fake(model, prompt, *a, **k):
             reply = call(model, prompt, *a, **k)
             if 'Solve these crossword clues' in prompt:
-                if not stuck:
-                    stuck.append(next(w for w in reply['answers'] if w != 'bloom'))
-                reply['answers'] = ['no' if w == stuck[0] else w for w in reply['answers']]
+                reply['answers'] = ['no' if w in wrong(reply['answers']) else w for w in reply['answers']]
             return reply
-        games.call_json = solver
-        article, = self.hard_stories(1)
-        ctx = {'dictionary': DICT, 'hard_dictionary': DICT6, 'known': self.known, 'recent': set()}
-        make = lambda again: games.make_hard_games(article, ctx, games.Budget(50, 600), random.Random(5),
-                                                   fetch=lambda url: ARTICLE_TEXT, again=again)
-        make(False)
-        self.assertEqual(self.sent('crosswords.php', 'add'), [])
-        kept = dict(article['hard_solved'])
-        self.assertEqual((article['hard_unsolved'], bool(kept)), (set(stuck), True))
-        self.prompts.clear()
-        make(True)
+        games.call_json = fake
+
+    def test_a_word_nobody_solves_is_swapped_out(self):
+        stuck = []
+
+        def wrong(answers):
+            if not stuck:
+                stuck.append(next(w for w in answers if w != 'bloom'))
+            return stuck
+        self.solver(wrong)
+        self.make(needs=('crossword',), budget=games.Budget(50, 600))
         grid, = self.sent('crosswords.php', 'add')
-        answers = {e['answer'] for e in cw.number_entries(grid['grid'])}
-        self.assertNotIn(stuck[0], answers)
-        asked = {w for p in self.prompts if 'for a hard crossword' in p for w in re.findall(r'^- ([a-z]+) \(', p, re.M)}
-        self.assertFalse(asked & set(kept))
+        self.assertNotIn(stuck[0], {e['answer'] for e in cw.number_entries(grid['grid'])})
+        self.assertEqual(self.ctx['hard_unsolved'], set(stuck))
+        asked = [set(re.findall(r'^- ([a-z]+) \(', p, re.M)) for p in self.prompts if 'for a big crossword' in p]
+        self.assertEqual(len(asked), 2)
+        self.assertFalse(asked[0] & asked[1])  # solved words keep their clue
+
+    def test_a_useless_solver_blames_no_words(self):
+        self.solver(lambda answers: answers)
+        self.make(needs=('crossword',), budget=games.Budget(50, 600))
+        self.assertEqual(self.sent('crosswords.php', 'add'), [])
+        self.assertEqual(self.ctx['hard_unsolved'], set())
+        self.assertEqual(sum('for a big crossword' in p for p in self.prompts), games.HARD_GRIDS)
+        self.assertEqual(len(self.sent('trivia.php', 'reject')), 1)
 
     def test_an_api_without_hard_games_gets_none(self):
         out, order = self.run_with([{'id': 1, 'url': 'https://ex.com/1', 'title': 'T',
