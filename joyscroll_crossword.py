@@ -6,7 +6,7 @@ across or down, is an entry, and every entry must be a word from the bank
 it was filled from, with no word used twice in one grid.
 
 The fill is a backtracking search over a handful of block patterns (5×5,
-and an open 4×4 as the fallback), always starting from one of the story's
+and an open 4×4 as the fallback; 7×7 for a hard grid, which has none), always starting from one of the story's
 own words, so every grid is about the story it was built for. Words from
 recent stories are tried before the general bank.
 """
@@ -24,7 +24,34 @@ PATTERNS_5 = [
 ]
 PATTERN_4 = ['....', '....', '....', '....']
 
+# The hard set's 7×7 patterns: every one that is symmetric and in one piece with
+# all entries 3 to 5 long, so the same word bank fills them. The first four have
+# 16 entries, the rest 14.
+PATTERNS_7 = [p.split('/') for p in (
+    '....###/....###/.....##/...#.../##...../###..../###....',
+    '#...###/....###/.....##/...#.../##...../###..../###...#',
+    '###..../###..../##...../...#.../.....##/....###/....###',
+    '###...#/###..../##...../...#.../.....##/....###/#...###',
+    '...####/....###/.....##/#.....#/##...../###..../####...',
+    '...####/....###/.....##/##...##/##...../###..../####...',
+    '...####/....###/....###/#.....#/###..../###..../####...',
+    '...####/....###/....###/##...##/###..../###..../####...',
+    '...####/...####/.....##/#.....#/##...../####.../####...',
+    '...####/...####/.....##/##...##/##...../####.../####...',
+    '...####/...####/....###/#.....#/###..../####.../####...',
+    '...####/...####/....###/##...##/###..../####.../####...',
+    '####.../###..../##...../#.....#/.....##/....###/...####',
+    '####.../###..../##...../##...##/.....##/....###/...####',
+    '####.../###..../###..../#.....#/....###/....###/...####',
+    '####.../###..../###..../##...##/....###/....###/...####',
+    '####.../####.../##...../#.....#/.....##/...####/...####',
+    '####.../####.../##...../##...##/.....##/...####/...####',
+    '####.../####.../###..../#.....#/....###/...####/...####',
+    '####.../####.../###..../##...##/....###/...####/...####',
+)]
+
 MIN_ENTRY = 3
+MAX_ENTRY = 5
 
 
 def entries(pattern):
@@ -89,13 +116,13 @@ def number_entries(grid):
 def validate_grid(grid, allowed):
     """Return a list of problems with a filled grid (empty = valid).
 
-    Checks it is square and 4×4 or 5×5, that every square is a block or a
-    letter, that every entry is MIN_ENTRY+ long and a word in `allowed`, and
-    that no word appears twice."""
+    Checks it is square and 4×4, 5×5 or 7×7 (a hard grid), that every square is a block or a
+    letter, that every entry is MIN_ENTRY to MAX_ENTRY long and a word in
+    `allowed`, and that no word appears twice."""
     problems = []
     size = len(grid)
-    if size not in (4, 5) or any(len(row) != size for row in grid):
-        return [f'grid must be 4×4 or 5×5, got {size} rows of {[len(r) for r in grid]}']
+    if size not in (4, 5, 7) or any(len(row) != size for row in grid):
+        return [f'grid must be 4×4, 5×5 or 7×7, got {size} rows of {[len(r) for r in grid]}']
     for r, row in enumerate(grid):
         for c, ch in enumerate(row):
             if ch != '#' and not ('a' <= ch <= 'z'):
@@ -107,6 +134,8 @@ def validate_grid(grid, allowed):
         word = e['answer']
         if len(word) < MIN_ENTRY:
             problems.append(f"{e['num']} {e['dir']} '{word}' is shorter than {MIN_ENTRY}")
+        elif len(word) > MAX_ENTRY:
+            problems.append(f"{e['num']} {e['dir']} '{word}' is longer than {MAX_ENTRY}")
         elif word not in allowed:
             problems.append(f"{e['num']} {e['dir']} '{word}' is not in the word bank")
         if word in seen:
@@ -208,24 +237,33 @@ def fill(pattern, index, seed_word, preferred=(), rng=None, max_steps=20000):
     return None
 
 
-def build_grid(bank_words, story_words, preferred=(), rng=None):
+def build_grid(bank_words, story_words, preferred=(), rng=None, hard=False):
     """Build one grid around a story.
 
     Tries each story word (longest first) as the seed, across the 5×5
     patterns in random order, then the open 4×4. The story's own words are
     added to what may be used, so a story word missing from the bank can still
-    seed its grid. Returns the grid, or None when nothing fills."""
+    seed its grid. Returns the grid, or None when nothing fills.
+
+    `hard` builds a 7×7 instead, or nothing: it never falls back to a smaller
+    grid, and it takes the fullest layout it can. Words outside MIN_ENTRY to MAX_ENTRY (a 6-letter Joyword) are never
+    used, whatever the bank holds."""
     rng = rng or random.Random()
-    story = sorted({w.lower() for w in story_words if MIN_ENTRY <= len(w) <= 5 and w.isalpha()},
+    story = sorted({w.lower() for w in story_words if MIN_ENTRY <= len(w) <= MAX_ENTRY and w.isalpha()},
                    key=len, reverse=True)
     if not story:
         return None
-    index = WordIndex(set(bank_words) | set(story))
+    index = WordIndex({w for w in bank_words if MIN_ENTRY <= len(w) <= MAX_ENTRY} | set(story))
     prefer = set(preferred) | set(story)
-    patterns = PATTERNS_5[:]
+    patterns = PATTERNS_7[:] if hard else PATTERNS_5[:]
     rng.shuffle(patterns)
+    if hard:
+        # The bigger the better: the fullest layouts (29 letters or more), in any
+        # order, before the emptier ones.
+        letters = lambda p: sum(row.count('.') for row in p)
+        patterns.sort(key=lambda p: -min(letters(p), 29))
     for seed in story:
-        for pattern in patterns + [PATTERN_4]:
+        for pattern in patterns + ([] if hard else [PATTERN_4]):
             if not any(n == len(seed) for _, _, _, n in entries(pattern)):
                 continue
             grid = fill(pattern, index, seed, prefer, rng)
