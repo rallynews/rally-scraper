@@ -979,6 +979,10 @@ def clean_hard_trivia(raw, text, rng, title=''):
     trivia, why = clean_trivia(raw)
     if not trivia:
         return None, 'writer', why
+    # The writer sometimes puts the headline, already shown above it, in front.
+    headline = title.strip()
+    if headline and trivia['question'].lower().startswith(headline.lower()):
+        trivia['question'] = trivia['question'][len(headline):].lstrip(' .:–—-')
     if not trivia['question'].endswith('?'):
         return None, 'writer', 'not a question'
     if re.search(r'\b(mentioned|named|listed|described|quoted|(this|the) (article|story|report|text|piece))\b',

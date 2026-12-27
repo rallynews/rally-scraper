@@ -364,6 +364,9 @@ class HardWordsTest(unittest.TestCase):
               'explanation': 'It led the way.', 'support': 'Neighbours planted the pear tree before the others.'}
         clean = lambda q: games.clean_hard_trivia({**ok, 'question': q}, HardCheckTests.TEXT, random.Random(1))
         self.assertTrue(clean(ok['question'])[0])
+        got = games.clean_hard_trivia({**ok, 'question': 'Got a tree? Plant it. ' + ok['question']}, HardCheckTests.TEXT,
+                                      random.Random(1), 'Got a tree? Plant it')
+        self.assertEqual(got[0]['question'], ok['question'])
         for q in ('How many trees were mentioned?', 'Which tree does the article name first?', 'Neighbours plant a tree'):
             self.assertIsNone(clean(q)[0], q)
 
