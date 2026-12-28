@@ -413,7 +413,7 @@ def word_ok(word, dictionary, length=None):
 
 def clue_ok(clue, word):
     """A clue that doesn't give the answer away and isn't overlong."""
-    c = (clue or '').strip()
+    c = clue.strip() if isinstance(clue, str) else ''
     if not c or len(c.split()) > 14 or len(c) > 120:
         return False
     stem = word[:4] if len(word) > 4 else word
@@ -474,6 +474,12 @@ def reject(article, stage, reason, model=None, dry_run=False, difficulty='easy')
 # ONE STORY
 # ═══════════════════════════════════════════════════════════════
 
+def clues_in(reply):
+    """The {word: clue} in a model's reply; {} when it sent some other shape."""
+    clues = (reply or {}).get('clues')
+    return clues if isinstance(clues, dict) else {}
+
+
 def solve_and_fix_clues(entries, clue_for, defs, budget, title):
     """Check every clue by having the checker solve it blind, from the clue and
     the answer's length alone. Clues it gets wrong are rewritten once and
@@ -505,7 +511,7 @@ def solve_and_fix_clues(entries, clue_for, defs, budget, title):
         fixed = call_json(WRITER_MODEL, clue_prompt([(w, defs.get(w, '')) for w in sorted(wrong)], title)
                           + '\nThe previous clues could not be solved: make each one point at exactly that word.',
                           budget, 400)
-        for w, c in ((fixed or {}).get('clues') or {}).items():
+        for w, c in clues_in(fixed).items():
             if w in wrong and clue_ok(c, w):
                 clue_for[w] = c.strip()
         retry = [w for w in wrong if clue_ok(clue_for.get(w), w)]
@@ -552,11 +558,16 @@ def rescue_crossword(article, text, known, recent, rng):
     return None
 
 
+# The most calls one story's easy set makes: writer, checker, clues, solver,
+# rewrite, solver.
+EASY_CALLS = 6
+
+
 def make_games(article, ctx, budget, rng, dry_run=False, fetch=fetch_article_text):
     """Trivia, Joyword answer and crossword for one story — whichever it still needs."""
     needs = article.get('needs') or {'trivia': True, 'word': True, 'crossword': True}
     print(f"\n  ▸ {article.get('title', '')[:70]}  (needs {', '.join(k for k, v in needs.items() if v and not k.startswith('hard_'))})")
-    if not budget.can_call(4):
+    if not budget.can_call(EASY_CALLS):
         print('      … model-call budget or time used up for this run')
         return False
     # Whether the story has any game yet: every story should end up with one.
@@ -691,7 +702,7 @@ def make_games(article, ctx, budget, rng, dry_run=False, fetch=fetch_article_tex
         if others:
             reply = call_json(WRITER_MODEL, clue_prompt([(w, defs.get(w, '')) for w in others],
                                                         article.get('title', '')), budget, 500)
-            for w, c in ((reply or {}).get('clues') or {}).items():
+            for w, c in clues_in(reply).items():
                 if w in others and clue_ok(c, w):
                     clue_for[w] = c.strip()
         checked = solve_and_fix_clues(entries, clue_for, defs, budget, article.get('title', ''))
@@ -700,6 +711,9 @@ def make_games(article, ctx, budget, rng, dry_run=False, fetch=fetch_article_tex
         if not checked:
             if rescued():
                 return True
+            if time.time() >= budget.deadline:
+                print('      … out of time — this story is tried again next scrape')
+                return False
             reject(article, 'crossword', 'some entries have no solvable clue', CHECKER_MODEL, dry_run)
             return True
         clues = [{'num': e['num'], 'dir': e['dir'], 'row': e['row'], 'col': e['col'], 'clue': checked[e['answer']],
@@ -1336,7 +1350,12 @@ def run(dry_run=False, limit=None):
     if not articles:
         return {'stories': 0, 'calls': 0}
 
-    known_rows = (api(WORDS_API_URL, WORDS_API_KEY, {'action': 'known'}) or {}).get('words') or []
+    bank = api(WORDS_API_URL, WORDS_API_KEY, {'action': 'known'})
+    if bank is None:
+        # Without it every story would fail its crossword, and be left alone for a week.
+        print("  The word bank couldn't be read — these stories are tried again next scrape")
+        return {'stories': 0, 'calls': 0}
+    known_rows = bank.get('words') or []
     known = {r['word']: r for r in known_rows if isinstance(r, dict) and r.get('word')}
     # Words from the last fortnight's stories are tried first in every grid.
     cutoff = time.strftime('%Y-%m-%d', time.gmtime(time.time() - STORY_WORD_DAYS * 86400))

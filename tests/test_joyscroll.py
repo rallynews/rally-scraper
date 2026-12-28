@@ -656,6 +656,29 @@ class HardStoryTest(WholeStoryTest):
         out, order = self.run_with(articles, max_calls=8)
         self.assertEqual([d for d, *_ in order], ['easy', 'easy'])
 
+    def test_an_unreadable_word_bank_costs_no_story_a_try(self):
+        self.known = None
+        articles = [{'id': 1, 'url': 'https://ex.com/1', 'title': 'T1', 'needs': {'trivia': True, 'word': True, 'crossword': True}}]
+        fake = games.api
+        games_api = lambda url, key, payload, dry_run=False: \
+            {'articles': articles} if payload['action'] == 'pending' else self.posted.append(payload)
+        saved = {k: getattr(games, k) for k in ('OPENROUTER_API_KEY', 'NEWS_API_URL', 'WORDS_API_KEY', 'TRIVIA_API_KEY')}
+        try:
+            for k in saved:
+                setattr(games, k, 'x')
+            games.api = games_api
+            self.assertEqual(games.run(), {'stories': 0, 'calls': 0})
+        finally:
+            games.api = fake
+            for k, v in saved.items():
+                setattr(games, k, v)
+        self.assertEqual([p['action'] for p in self.posted], ['known'])
+
+    def test_clues_in_the_wrong_shape_are_no_clues(self):
+        for reply in (None, {}, {'clues': ['a', 'b']}, {'clues': 'x'}):
+            self.assertEqual(games.clues_in(reply), {})
+        self.assertFalse(games.clue_ok(['A flower'], 'bloom'))
+
     def hard_stories(self, n):
         needs = {k: k.startswith('hard_') for k in ('trivia', 'word', 'crossword', 'hard_trivia', 'hard_word', 'hard_crossword')}
         return [{'id': i, 'url': f'https://ex.com/{i}', 'title': f'T{i}', 'needs': dict(needs)} for i in range(1, n + 1)]
